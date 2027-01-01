@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "node scripts/next.mjs dev",
     "build": "prisma generate && next build",
-    "start": "next start",
+    "start": "node scripts/next.mjs start",
     "lint": "next lint",
     "generate": "prisma generate",
     "typecheck": "prisma generate && tsc --noEmit",
