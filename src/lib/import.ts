@@ -84,13 +84,17 @@ export function parseSpreadsheet(buffer: Buffer, filename: string): { headers: s
     raw: false,
   });
   if (matrix.length === 0) invalid("The spreadsheet has no rows");
-  const headers = matrix[0].map((header) => String(header).trim()).filter(Boolean);
-  if (headers.length === 0) invalid("The first row must contain column headers");
+  const columns = matrix[0]
+    .map((header, index) => ({ header: String(header).trim(), index }))
+    .filter((column) => Boolean(column.header));
+  if (columns.length === 0) invalid("The first row must contain column headers");
+  if (new Set(columns.map((column) => column.header)).size !== columns.length) invalid("Column headers must be unique");
+  const headers = columns.map((column) => column.header);
   if (matrix.length - 1 > MAX_IMPORT_ROWS) invalid(`Import is limited to ${MAX_IMPORT_ROWS} data rows`);
   const rows = matrix.slice(1).map((row) => {
     const record: Record<string, unknown> = {};
-    headers.forEach((header, index) => {
-      record[header] = row[index] ?? "";
+    columns.forEach((column) => {
+      record[column.header] = row[column.index] ?? "";
     });
     return record;
   });
@@ -105,6 +109,23 @@ export function autoMapping(headers: string[]): Record<string, string> {
     if (index >= 0) mapping[field] = headers[index];
   }
   return mapping;
+}
+
+/** Validate browser-supplied mappings against the actual source columns. */
+export function normalizeImportMapping(headers: string[], mappingInput: Record<string, string>) {
+  if (!mappingInput || typeof mappingInput !== "object" || Array.isArray(mappingInput)) invalid("Invalid column mapping");
+  const allowedFields = new Set<string>(CANONICAL_PARTICIPANT_FIELDS);
+  const mapping: Record<string, string> = {};
+  for (const [field, source] of Object.entries(mappingInput)) {
+    if (!allowedFields.has(field)) invalid(`Unknown participant field: ${field}`);
+    if (source === "" || source === null || source === undefined) continue;
+    if (typeof source !== "string" || !headers.includes(source)) invalid(`Column "${String(source)}" is not present in the spreadsheet`);
+    if (Object.values(mapping).includes(source)) invalid("A spreadsheet column cannot be mapped to more than one participant field");
+    mapping[field] = source;
+  }
+  const result = importMappingSchema.safeParse(mapping);
+  if (!result.success) invalid("Invalid column mapping", result.error.issues);
+  return result.data;
 }
 
 function valueFor(row: Record<string, unknown>, mapping: Record<string, string>, field: string): string {
@@ -126,10 +147,10 @@ export function validateImportRows(
   rows: Record<string, unknown>[],
   mappingInput: Record<string, string>,
   existing: ExistingParticipant[] = [],
+  headers?: string[],
 ): ImportPreview {
-  const mappingResult = importMappingSchema.safeParse(mappingInput);
-  if (!mappingResult.success) invalid("Invalid column mapping", mappingResult.error.issues);
-  const mapping = mappingResult.data;
+  const sourceHeaders = headers ?? Object.keys(rows[0] ?? {});
+  const mapping = normalizeImportMapping(sourceHeaders, mappingInput);
   const validated: ImportRow[] = [];
   const seenIds = new Set<string>();
   const seenContacts = new Set<string>();
@@ -192,7 +213,7 @@ export function validateImportRows(
 
   const counts: Record<ImportCategory, number> = { accepted: 0, duplicate: 0, invalid: 0, skipped: 0 };
   for (const row of validated) counts[row.category] += 1;
-  return { headers: Object.keys(mapping).length ? Object.values(mapping) : [], mapping, rows: validated, counts };
+  return { headers: sourceHeaders, mapping, rows: validated, counts };
 }
 
 export function importErrorCsv(preview: ImportPreview): string {

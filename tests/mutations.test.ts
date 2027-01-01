@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { prisma } from "@/lib/db";
 import { executeMutation } from "@/lib/mutations";
+import { previewRegistrationImport } from "@/lib/services/registrations";
 import { createApprovedEvent, createFixture } from "./fixtures";
 
 function form(values: Record<string, string | number>) {
@@ -38,5 +39,26 @@ describe("browser mutation boundary", () => {
     const pass = await executeMutation(fixture.actors.coordinator, "attendance.qr", form({ eventId: event.id, participantId: participant.id, sessionId: "" }));
     expect(pass.qrDataUrl).toBeTypeOf("string");
     await expect(executeMutation(fixture.actors.otherAdmin, "attendance.checkin", form({ eventId: event.id, participantId: participant.id, method: "MANUAL" }))).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+
+  it("decodes registration column mappings at the browser boundary", async () => {
+    const fixture = await createFixture();
+    const { event } = await createApprovedEvent(fixture);
+    const csv = "Name,Registration ID,Learner,Enrollment\nAlice,A-1,Alice Learner,AL-1\n";
+    const preview = await previewRegistrationImport(fixture.actors.coordinator, event.id, { buffer: Buffer.from(csv), filename: "participants.csv", mimeType: "text/csv" });
+    const result = await executeMutation(fixture.actors.coordinator, "registration.remap", form({
+      batchId: preview.batch.id,
+      "mapping.name": "Learner",
+      "mapping.registrationId": "Enrollment",
+      "mapping.email": "",
+    }));
+    expect(result.batchId).toBe(preview.batch.id);
+    const stored = await prisma.registrationImport.findUniqueOrThrow({ where: { id: preview.batch.id } });
+    expect(stored.mappingJson).toEqual({ name: "Learner", registrationId: "Enrollment" });
+    expect(JSON.stringify(stored.rowsJson)).toContain("Alice Learner");
+    expect(JSON.stringify(stored.rowsJson)).toContain("AL-1");
+    await expect(executeMutation(fixture.actors.coordinator, "registration.remap", form({ batchId: preview.batch.id, mapping: "not-an-object" }))).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(executeMutation(fixture.actors.coordinator, "registration.remap", form({ batchId: preview.batch.id, "mapping.__proto__.polluted": "yes" }))).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });

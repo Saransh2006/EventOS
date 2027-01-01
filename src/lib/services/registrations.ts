@@ -4,6 +4,7 @@ import { recordAudit } from "../audit";
 import {
   conflict,
   invalid,
+  normalizeContact,
   normalizeExternalId,
   notFound,
   type Actor,
@@ -16,6 +17,7 @@ import {
   participantsToCsv,
   parseSpreadsheet,
   validateImportRows,
+  type ExistingParticipant,
   type ImportPreview,
   type ImportRow,
 } from "../import";
@@ -48,7 +50,7 @@ export async function previewRegistrationImport(
   const access = await requireEventRole(actor, eventId, "participants");
   const parsed = parseSpreadsheet(input.buffer, input.filename);
   const mapping = input.mapping ?? autoMapping(parsed.headers);
-  const preview = validateImportRows(parsed.rows, mapping, await existingParticipants(prisma, eventId));
+  const preview = validateImportRows(parsed.rows, mapping, await existingParticipants(prisma, eventId), parsed.headers);
   const written = await writePrivateFile(input, access.event.organizationId);
   try {
     return await prisma.$transaction(async (db) => {
@@ -60,7 +62,7 @@ export async function previewRegistrationImport(
           eventId,
           sourceName: input.filename,
           importedById: actor.id,
-          mappingJson: jsonInput(mapping),
+          mappingJson: jsonInput(preview.mapping),
           rowsJson: jsonInput(preview),
           sourceRowsJson: jsonInput(parsed.rows),
           rowCountsJson: jsonInput(preview.counts),
@@ -82,16 +84,81 @@ export async function previewRegistrationImport(
   }
 }
 
-function reconcileRows(preview: ImportPreview, existing: Array<{ externalRegistrationKey?: string | null }>): ImportPreview {
+type StoredImportBatch = { sourceRowsJson: unknown; rowsJson: unknown; mappingJson: unknown };
+
+function storedImportSource(batch: StoredImportBatch) {
+  const previous = parseJson<ImportPreview>(batch.rowsJson, { headers: [], mapping: {}, rows: [], counts: { accepted: 0, duplicate: 0, invalid: 0, skipped: 0 } });
+  const sourceRows = parseJson<unknown>(batch.sourceRowsJson, []);
+  if (!Array.isArray(sourceRows) || sourceRows.some((row) => !row || typeof row !== "object" || Array.isArray(row))) {
+    invalid("Import source rows are unavailable; upload the spreadsheet again");
+  }
+  const rows = sourceRows as Record<string, unknown>[];
+  const headerSet = new Set<string>();
+  const headers: string[] = [];
+  const addHeader = (header: unknown) => {
+    if (typeof header === "string" && header && !headerSet.has(header)) {
+      headerSet.add(header);
+      headers.push(header);
+    }
+  };
+  // New previews persist every named source header. The union also supports
+  // older batches whose preview only listed their initially mapped columns.
+  for (const row of rows) Object.keys(row).forEach(addHeader);
+  if (Array.isArray(previous.headers)) previous.headers.forEach(addHeader);
+  if (!headers.length) invalid("Import source headers are unavailable; upload the spreadsheet again");
+  const mapping = parseJson<Record<string, string>>(batch.mappingJson, previous.mapping);
+  return { previous, rows, headers, mapping };
+}
+
+export async function remapRegistrationImport(actor: Actor, batchId: string, mapping: Record<string, string>) {
+  return prisma.$transaction(async (db) => {
+    const batch = await db.registrationImport.findUnique({ where: { id: batchId }, include: { event: true } });
+    if (!batch) notFound("Import batch not found");
+    const access = await requireEventRole(actor, batch.eventId, "participants", db);
+    if (batch.status !== "PREVIEW") conflict("A completed import cannot be remapped");
+    const { previous, rows, headers } = storedImportSource(batch);
+    const preview = validateImportRows(rows, mapping, await existingParticipants(db, batch.eventId), headers);
+    const updated = await db.registrationImport.update({
+      where: { id: batch.id },
+      data: {
+        mappingJson: jsonInput(preview.mapping),
+        rowsJson: jsonInput(preview),
+        rowCountsJson: jsonInput(preview.counts),
+      },
+    });
+    await recordAudit({
+      organizationId: access.event.organizationId,
+      eventId: batch.eventId,
+      actorId: actor.id,
+      action: "registration.import_remapped",
+      entityType: "RegistrationImport",
+      entityId: batch.id,
+      before: { mapping: parseJson<Record<string, string>>(batch.mappingJson, {}), counts: previous.counts },
+      after: { mapping: preview.mapping, counts: preview.counts },
+    }, db);
+    return { batch: updated, preview };
+  });
+}
+
+function reconcileRows(preview: ImportPreview, existing: ExistingParticipant[]): ImportPreview {
   const keys = new Set(existing.map((participant) => participant.externalRegistrationKey).filter(Boolean).map(String));
+  const contacts = new Set(
+    existing
+      .map((participant) => participant.email || participant.phone)
+      .filter(Boolean)
+      .map((contact) => `contact:${normalizeContact(String(contact))}`),
+  );
   const rows = preview.rows.map((row): ImportRow => {
     if (row.category !== "accepted") return row;
     const data = row.data ?? {};
     const key = normalizeExternalId(String(data.registrationId ?? ""));
-    if (keys.has(key)) {
+    const contact = String(data.email || data.phone || "");
+    const contactKey = contact ? `contact:${normalizeContact(contact)}` : "";
+    if (keys.has(key) || (contactKey && contacts.has(contactKey))) {
       return { ...row, category: "duplicate", errors: ["Duplicate appeared after preview; review before importing"] };
     }
     keys.add(key);
+    if (contactKey) contacts.add(contactKey);
     return row;
   });
   const counts = { accepted: 0, duplicate: 0, invalid: 0, skipped: 0 } as Record<ImportRow["category"], number>;
@@ -106,8 +173,12 @@ export async function commitRegistrationImport(actor: Actor, batchId: string) {
     const access = await requireEventRole(actor, batch.eventId, "participants", db);
     if (batch.status === "COMPLETED") return { batch, participants: [], alreadyCommitted: true };
     if (batch.status !== "PREVIEW") conflict("Import batch is not awaiting commit");
-    const preview = parseJson<ImportPreview>(batch.rowsJson, { headers: [], mapping: {}, rows: [], counts: { accepted: 0, duplicate: 0, invalid: 0, skipped: 0 } });
-    const reconciled = reconcileRows(preview, await existingParticipants(db, batch.eventId));
+    const { rows, headers, mapping } = storedImportSource(batch);
+    const existing = await existingParticipants(db, batch.eventId);
+    // Re-read the saved source and mapping at commit time. A preview is only a
+    // review snapshot; it must not bypass validation or current duplicate checks.
+    const revalidated = validateImportRows(rows, mapping, existing, headers);
+    const reconciled = reconcileRows(revalidated, existing);
     const created = [];
     for (const row of reconciled.rows) {
       if (row.category !== "accepted" || !row.data) continue;
@@ -131,7 +202,7 @@ export async function commitRegistrationImport(actor: Actor, batchId: string) {
     }
     const updatedBatch = await db.registrationImport.update({
       where: { id: batch.id },
-      data: { status: "COMPLETED", rowsJson: jsonInput(reconciled), rowCountsJson: jsonInput(reconciled.counts) },
+      data: { status: "COMPLETED", mappingJson: jsonInput(reconciled.mapping), rowsJson: jsonInput(reconciled), rowCountsJson: jsonInput(reconciled.counts) },
     });
     await recordAudit({ organizationId: access.event.organizationId, eventId: batch.eventId, actorId: actor.id, action: "registration.imported", entityType: "RegistrationImport", entityId: batch.id, before: { status: batch.status }, after: { status: "COMPLETED", counts: reconciled.counts, created: created.length } }, db);
     return { batch: updatedBatch, participants: created, alreadyCommitted: false };
