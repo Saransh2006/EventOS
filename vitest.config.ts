@@ -13,7 +13,11 @@ export default defineConfig({
     include: ["tests/**/*.test.ts"],
     testTimeout: 30_000,
     hookTimeout: 30_000,
+    // These integration tests share one SQLite file and migrate it in setup.
+    // Serializing files prevents concurrent migration and database cleanup.
+    fileParallelism: false,
     pool: "forks",
+    poolOptions: { forks: { singleFork: true } },
     env: {
       DATABASE_URL: `file:${databasePath}`,
       NEXTAUTH_SECRET: "vitest-only-secret",
