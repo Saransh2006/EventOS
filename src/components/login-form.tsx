@@ -1,11 +1,9 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import { signIn } from "next-auth/react";
 import { useState, type FormEvent } from "react";
 
 export function LoginForm() {
-  const router = useRouter();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -14,14 +12,29 @@ export function LoginForm() {
     setPending(true);
     setError("");
     const form = new FormData(event.currentTarget);
-    const result = await signIn("credentials", { email: String(form.get("email") || ""), password: String(form.get("password") || ""), redirect: false });
-    setPending(false);
-    if (result?.error) {
-      setError("Email or password is incorrect, or the account is inactive.");
-      return;
+    try {
+      const result = await signIn("credentials", {
+        email: String(form.get("email") || ""),
+        password: String(form.get("password") || ""),
+        callbackUrl: "/dashboard",
+        redirect: false,
+      });
+      if (result?.error) {
+        setError("Email or password is incorrect, or the account is inactive.");
+        return;
+      }
+      if (!result?.ok) {
+        setError("Unable to sign in. Please try again.");
+        return;
+      }
+      // A full navigation ensures the new session cookie is sent with the
+      // dashboard request instead of reusing a prefetched logged-out route.
+      window.location.assign("/dashboard");
+    } catch {
+      setError("Unable to sign in. Please try again.");
+    } finally {
+      setPending(false);
     }
-    router.push("/dashboard");
-    router.refresh();
   }
 
   return (

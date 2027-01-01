@@ -10,7 +10,9 @@ npm run db:setup       # applies the checked-in SQLite migration and seeds synth
 npm run dev -- --hostname 0.0.0.0 --port 3000
 ```
 
-Open `http://localhost:3000`. The seed is synthetic and uses the password `Password123!` for every demo account:
+Open `http://localhost:3000`. Arena previews started through `npm run dev` or `npm start` automatically use their public HTTPS origin for NextAuth and the app URL; local development keeps the localhost URL. For another HTTPS deployment, set `NEXTAUTH_URL` and `APP_URL` to that public origin instead of localhost.
+
+The seed is synthetic and uses the password `Password123!` for every demo account:
 
 | Role | Email |
 |---|---|
