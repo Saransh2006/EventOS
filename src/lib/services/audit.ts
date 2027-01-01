@@ -62,7 +62,11 @@ async function canReadAudit(actor: Actor, context: AccessContext, row: AuditRow)
   if (row.eventId) {
     try {
       const access = await requireEvent(actor, row.eventId);
-      return access.event.organizationId === row.organizationId;
+      if (access.event.organizationId !== row.organizationId) return false;
+      // Event membership alone does not grant access to other people's audit
+      // history. Operational/audit roles retain their existing visibility;
+      // restricted members can still see their own activity.
+      return access.canAudit || row.actorId === actor.id;
     } catch { return false; }
   }
   if (row.entityType === "EventProposal") return canReadProposal(actor, row.entityId, row.organizationId);

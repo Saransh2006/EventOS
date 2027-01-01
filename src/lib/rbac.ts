@@ -110,6 +110,10 @@ export async function requireEvent(actor: Actor, eventId: string, db: DbClient =
   };
 }
 
+export function canViewEventOperations(access: Awaited<ReturnType<typeof requireEvent>>) {
+  return access.canManage || access.canReview || access.canViewDepartment || access.isTeamMember || access.canViewClub || (access.isEventMember && !access.isParticipant);
+}
+
 export async function requireEventRole(actor: Actor, eventId: string, capability: "manage" | "review" | "participants" | "participants:summary" | "finance" | "finance:write" | "audit", db: DbClient = prisma) {
   const access = await requireEvent(actor, eventId, db);
   if (capability === "manage" || capability === "finance:write") {
@@ -117,7 +121,7 @@ export async function requireEventRole(actor: Actor, eventId: string, capability
   }
   if (capability === "review" && !access.canReview) forbidden();
   if (capability === "participants" && !access.canManage) forbidden("Participant details require event management access");
-  if (capability === "participants:summary" && !access.canView) forbidden();
+  if (capability === "participants:summary" && !canViewEventOperations(access)) forbidden("Participant summaries require operational event access");
   if (capability === "finance" && !access.canManage && !access.canReview && !access.canViewDepartment) forbidden();
   if (capability === "audit" && !access.canAudit) forbidden();
   return access;

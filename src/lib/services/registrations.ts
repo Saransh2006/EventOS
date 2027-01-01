@@ -53,15 +53,12 @@ export async function previewRegistrationImport(
   try {
     return await prisma.$transaction(async (db) => {
       const scopedAccess = await requireEventRole(actor, eventId, "participants", db);
-      const file = await createFileAsset(actor, scopedAccess.event.organizationId, input, written.key, db, {
-        eventId,
-        entityType: "REGISTRATION_IMPORT",
-      });
+      // Create the batch first so the file's entity parent is a real row in the
+      // same event, rather than a client-supplied or temporarily empty label.
       const batch = await db.registrationImport.create({
         data: {
           eventId,
           sourceName: input.filename,
-          fileId: file.id,
           importedById: actor.id,
           mappingJson: jsonInput(mapping),
           rowsJson: jsonInput(preview),
@@ -70,9 +67,14 @@ export async function previewRegistrationImport(
           status: "PREVIEW",
         },
       });
-      await db.fileAsset.update({ where: { id: file.id }, data: { entityId: batch.id } });
+      const file = await createFileAsset(actor, scopedAccess.event.organizationId, input, written.key, db, {
+        eventId,
+        entityType: "REGISTRATION_IMPORT",
+        entityId: batch.id,
+      });
+      const linkedBatch = await db.registrationImport.update({ where: { id: batch.id }, data: { fileId: file.id } });
       await recordAudit({ organizationId: scopedAccess.event.organizationId, eventId, actorId: actor.id, action: "registration.import_previewed", entityType: "RegistrationImport", entityId: batch.id, after: { sourceName: input.filename, counts: preview.counts, fileId: file.id } }, db);
-      return { batch, preview };
+      return { batch: linkedBatch, preview };
     });
   } catch (error) {
     await removePrivateFile(written.destination);

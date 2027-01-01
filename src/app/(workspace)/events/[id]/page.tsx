@@ -20,10 +20,10 @@ async function EventOverviewPage({ params }: { params: { id: string } }) {
     {overview.restricted && <div className="mb-5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">You have read-only event access. Operational details and participant records are limited to your assigned scope.</div>}
     <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
       {[
-        { label: "Registered participants", value: overview.attendance.registered, note: `${overview.attendance.checkedIn} checked in` },
+        { label: "Registered participants", value: overview.attendance?.registered ?? "—", note: overview.attendance ? `${overview.attendance.checkedIn} checked in` : "Participant summary restricted" },
         { label: "Tasks", value: overview.tasks.total, note: `${overview.tasks.done} done · ${overview.tasks.overdue} overdue` },
         { label: "Open incidents", value: overview.incidents.open, note: `${overview.incidents.unassignedHigh} high priority unassigned` },
-        { label: "Run-of-show", value: overview.schedule.length, note: `${overview.attendance.checkpoints} attendance checkpoints` },
+        { label: "Run-of-show", value: overview.schedule.length, note: overview.attendance ? `${overview.attendance.checkpoints} attendance checkpoints` : "Attendance summary restricted" },
       ].map((stat) => <div key={stat.label} className="card card-pad"><div className="stat-label">{stat.label}</div><div className="stat-value">{stat.value}</div><div className="mt-1 text-xs text-slate-400">{stat.note}</div></div>)}
     </section>
     {access.canManage && (eventStatusTransitions[event.status]?.length ?? 0) > 0 && <section className="card card-pad mt-6"><div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end"><div><h2 className="section-title">Event lifecycle</h2><p className="mt-1 text-xs text-slate-400">Move the workspace forward as registration and delivery progress.</p></div><MutationForm action="event.status" hidden={{ eventId: event.id }} submitLabel="Update status" className="flex items-end gap-2"><div><label className="label" htmlFor="event-next-status">Next status</label><select className="select" id="event-next-status" name="status">{(eventStatusTransitions[event.status] ?? []).map((status) => <option key={status} value={status}>{status.replaceAll("_", " ")}</option>)}</select></div></MutationForm></div></section>}

@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { prisma } from "@/lib/db";
 import { createApprovedEvent, createFixture } from "./fixtures";
-import { commitRegistrationImport, exportParticipants, previewRegistrationImport } from "@/lib/services/registrations";
-import { checkinParticipant, correctAttendance, createCheckinToken, importAttendanceSpreadsheet, scanCheckinToken } from "@/lib/services/attendance";
+import { commitRegistrationImport, exportParticipants, previewRegistrationImport, registrationSummary } from "@/lib/services/registrations";
+import { attendanceSummary, checkinParticipant, correctAttendance, createCheckinToken, importAttendanceSpreadsheet, scanCheckinToken } from "@/lib/services/attendance";
 import { createActionItem, createMeeting, createTask, createTeam, updateTaskStatus } from "@/lib/services/planning";
-import { createIncident, createScheduleItem, updateIncident, updateScheduleActual } from "@/lib/services/operations";
+import { createIncident, createScheduleItem, getEventDayOverview, updateIncident, updateScheduleActual } from "@/lib/services/operations";
+import { actorFromUser } from "@/lib/rbac";
 import { createBudgetItem, createSponsor, financeSummary } from "@/lib/services/finance";
 import { closeEvent, getReportPdf, reviewReport, saveReportDraft, submitReport } from "@/lib/services/reporting";
 
@@ -123,5 +124,23 @@ describe("planning, operations, finance, and reporting", () => {
     const pdf = await getReportPdf(fixture.actors.reviewer, submitted.id);
     expect(pdf.subarray(0, 4).toString()).toBe("%PDF");
     expect(pdf.length).toBeGreaterThan(1000);
+  });
+
+  it("withholds participant aggregates from restricted event viewers", async () => {
+    const { fixture, event } = await eventFixture();
+    const user = await prisma.user.create({ data: { fullName: "Event Participant", email: `participant-${crypto.randomUUID()}@test.local`, passwordHash: "not-used" } });
+    await prisma.membership.create({ data: { userId: user.id, organizationId: fixture.organization.id, scopeType: "EVENT", scopeId: event.id, role: "PARTICIPANT", status: "ACTIVE", joinedAt: new Date() } });
+    const participant = await prisma.participant.create({ data: { eventId: event.id, name: "Alice Participant", registrationStatus: "CHECKED_IN" } });
+    await prisma.attendance.create({ data: { eventId: event.id, participantId: participant.id, status: "CHECKED_IN", checkedInAt: new Date(), checkedInById: fixture.coordinator.id, method: "MANUAL" } });
+    const actor = actorFromUser(user);
+
+    const overview = await getEventDayOverview(actor, event.id);
+    expect(overview.restricted).toBe(true);
+    expect(overview.attendance).toBeNull();
+    await expect(registrationSummary(actor, event.id)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(attendanceSummary(actor, event.id)).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    const managerOverview = await getEventDayOverview(fixture.actors.coordinator, event.id);
+    expect(managerOverview.attendance).toEqual({ checkedIn: 1, checkpoints: 1, registered: 1 });
   });
 });

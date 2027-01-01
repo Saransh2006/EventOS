@@ -3,9 +3,11 @@ import { prisma } from "@/lib/db";
 import type { Actor } from "@/lib/domain";
 import { recordAudit } from "@/lib/audit";
 import { listNotifications, markNotificationRead } from "@/lib/services/notifications";
+import { listAuditEvents } from "@/lib/services/audit";
+import { executeMutation } from "@/lib/mutations";
 import { createBudgetItem, financeSummary } from "@/lib/services/finance";
 import { previewRegistrationImport } from "@/lib/services/registrations";
-import { listFiles, readPrivateFile } from "@/lib/storage";
+import { listFiles, readPrivateFile, storePrivateFile } from "@/lib/storage";
 import { createIncident, updateIncident } from "@/lib/services/operations";
 import { getReportVersions, reviewReport, saveReportDraft, submitReport } from "@/lib/services/reporting";
 import { createApprovedEvent, createFixture } from "./fixtures";
@@ -21,6 +23,21 @@ async function addEventVolunteer(fixture: Awaited<ReturnType<typeof createFixtur
   await prisma.membership.create({ data: { userId: user.id, organizationId: fixture.organization.id, scopeType: "EVENT", scopeId: eventId, role: "VOLUNTEER", status: "ACTIVE", joinedAt: new Date() } });
   const actor: Actor = { id: user.id, email: user.email, name: user.fullName, sessionVersion: user.sessionVersion };
   return { user, actor };
+}
+
+async function addClubVolunteer(fixture: Awaited<ReturnType<typeof createFixture>>) {
+  const user = await prisma.user.create({ data: { fullName: "Club Volunteer", email: `club-volunteer-${crypto.randomUUID()}@test.local`, passwordHash: "not-used" } });
+  await prisma.membership.create({ data: { userId: user.id, organizationId: fixture.organization.id, scopeType: "CLUB", scopeId: fixture.club.id, role: "VOLUNTEER", status: "ACTIVE", joinedAt: new Date() } });
+  const actor: Actor = { id: user.id, email: user.email, name: user.fullName, sessionVersion: user.sessionVersion };
+  return { user, actor };
+}
+
+function uploadForm(values: Record<string, string>) {
+  const data = new FormData();
+  for (const [key, value] of Object.entries(values)) data.set(key, value);
+  const bytes = new Uint8Array(Buffer.from("%PDF-1.4\\nsynthetic evidence"));
+  data.set("file", new File([bytes], "evidence.pdf", { type: "application/pdf" }));
+  return data;
 }
 
 describe("authorization, privacy, and workflow regressions", () => {
@@ -89,5 +106,60 @@ describe("authorization, privacy, and workflow regressions", () => {
     expect(payload).not.toContain("123");
     expect(payload).not.toContain("private");
     expect(audit.beforeJson).toMatchObject({ status: "OPEN" });
+  });
+
+  it("validates upload labels, entity parents, and write capabilities", async () => {
+    const { fixture, event } = await eventFixture();
+    const { actor: volunteer } = await addEventVolunteer(fixture, event.id);
+    const otherEvent = (await createApprovedEvent(fixture)).event;
+    const otherParticipant = await prisma.participant.create({ data: { eventId: otherEvent.id, name: "Other Event Participant", externalRegistrationId: "OTHER-1", externalRegistrationKey: "other1" } });
+    const budget = await createBudgetItem(fixture.actors.coordinator, event.id, { itemType: "ESTIMATE", category: "Venue", description: "Hall", amountMinor: 100, currency: "INR" });
+    const base = { organizationId: fixture.organization.id, eventId: event.id };
+
+    await expect(executeMutation(volunteer, "file.upload", uploadForm({ ...base, entityType: "REPORT" }))).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(executeMutation(fixture.actors.reviewer, "file.upload", uploadForm({ ...base, entityType: "BUDGET", entityId: budget.id }))).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(executeMutation(fixture.actors.coordinator, "file.upload", uploadForm({ ...base, entityType: "PARTICIPANT", entityId: otherParticipant.id }))).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(executeMutation(fixture.actors.coordinator, "file.upload", uploadForm({ ...base, entityType: "UNKNOWN", entityId: otherParticipant.id }))).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(executeMutation(fixture.actors.coordinator, "file.upload", uploadForm(base))).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    const result = await executeMutation(fixture.actors.coordinator, "file.upload", uploadForm({ ...base, entityType: "REPORT" }));
+    expect(result.fileId).toBeTypeOf("string");
+    const asset = await prisma.fileAsset.findUniqueOrThrow({ where: { id: String(result.fileId) } });
+    expect(asset).toMatchObject({ eventId: event.id, entityType: "REPORT", entityId: null });
+    expect(await prisma.fileAsset.count({ where: { eventId: event.id } })).toBe(1);
+  });
+
+  it("uses the download policy when listing files", async () => {
+    const { fixture, event } = await eventFixture();
+    const report = await storePrivateFile(fixture.actors.coordinator, fixture.organization.id, { buffer: Buffer.from("%PDF-1.4\\nreport"), filename: "report.pdf", mimeType: "application/pdf" }, undefined, { eventId: event.id, entityType: "REPORT" });
+    const budget = await createBudgetItem(fixture.actors.coordinator, event.id, { itemType: "ESTIMATE", category: "Venue", description: "Hall", amountMinor: 100, currency: "INR" });
+    const financial = await storePrivateFile(fixture.actors.coordinator, fixture.organization.id, { buffer: Buffer.from("%PDF-1.4\\nfinance"), filename: "finance.pdf", mimeType: "application/pdf" }, undefined, { eventId: event.id, entityType: "BUDGET", entityId: budget.id });
+    const reviewerFiles = await listFiles(fixture.actors.reviewer, { eventId: event.id });
+    expect(reviewerFiles.map((asset) => asset.id)).toContain(financial.id);
+    expect((await readPrivateFile(fixture.actors.reviewer, financial.id)).asset.id).toBe(financial.id);
+
+    const { actor: clubVolunteer } = await addClubVolunteer(fixture);
+    expect(await listFiles(clubVolunteer, { eventId: event.id })).toEqual([]);
+    await expect(readPrivateFile(clubVolunteer, report.id)).rejects.toMatchObject({ code: "NOT_FOUND" });
+    await expect(readPrivateFile(clubVolunteer, financial.id)).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+    const { actor: eventVolunteer } = await addEventVolunteer(fixture, event.id);
+    const volunteerFiles = await listFiles(eventVolunteer, { eventId: event.id });
+    expect(volunteerFiles.map((asset) => asset.id)).toContain(report.id);
+    expect(volunteerFiles.map((asset) => asset.id)).not.toContain(financial.id);
+    expect((await readPrivateFile(eventVolunteer, report.id)).asset.id).toBe(report.id);
+    await expect(readPrivateFile(eventVolunteer, financial.id)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+
+  it("limits event audit history to oversight roles and the actor", async () => {
+    const { fixture, event } = await eventFixture();
+    const { actor: volunteer } = await addEventVolunteer(fixture, event.id);
+    const otherEntry = await recordAudit({ organizationId: fixture.organization.id, eventId: event.id, actorId: fixture.coordinator.id, action: "test.other", entityType: "Event", entityId: event.id });
+    const ownEntry = await recordAudit({ organizationId: fixture.organization.id, eventId: event.id, actorId: volunteer.id, action: "test.own", entityType: "Event", entityId: event.id });
+    const visible = await listAuditEvents(volunteer, fixture.organization.id);
+    expect(visible.some((entry) => entry.id === otherEntry.id)).toBe(false);
+    expect(visible.some((entry) => entry.id === ownEntry.id)).toBe(true);
+    const reviewerEntries = await listAuditEvents(fixture.actors.reviewer, fixture.organization.id);
+    expect(reviewerEntries.some((entry) => entry.id === otherEntry.id)).toBe(true);
   });
 });

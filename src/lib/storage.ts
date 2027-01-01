@@ -69,31 +69,112 @@ export async function removePrivateFile(destination: string) {
   await fs.rm(destination, { force: true }).catch(() => undefined);
 }
 
-async function authorizeMetadata(actor: Actor, organizationId: string, metadata: FileMetadata, db: DbClient) {
-  const context = await requireOrganization(actor, organizationId, undefined, db);
-  if (metadata.eventId) {
-    const event = await db.event.findFirst({ where: { id: metadata.eventId, organizationId }, select: { id: true, proposalId: true } });
-    if (!event) notFound("Event not found");
-    const access = await requireEvent(actor, event.id, db);
-    if (metadata.proposalId && event.proposalId !== metadata.proposalId) notFound("File parent does not match the event");
-    const sensitive = metadata.entityType === "REGISTRATION_IMPORT" || metadata.entityType === "PARTICIPANT";
-    const financial = metadata.entityType === "BUDGET" || metadata.entityType === "SPONSOR_DELIVERABLE";
-    if (sensitive && !access.canManage) notFound("File not found");
-    if (financial && !access.canManage && !access.canReview && !access.canViewDepartment) notFound("File not found");
-    if (!sensitive && !financial && !access.canManage && !access.canReview && !access.canViewDepartment && !access.canAudit && !access.isTeamMember && !access.isEventMember) notFound("File not found");
+const FILE_ENTITY_TYPES = new Set([
+  "PROPOSAL", "TASK", "INCIDENT", "REPORT", "METRIC", "OUTCOME",
+  "REGISTRATION_IMPORT", "PARTICIPANT", "BUDGET", "SPONSOR_DELIVERABLE", "ORGANIZATION",
+]);
+const SENSITIVE_FILE_TYPES = new Set(["REGISTRATION_IMPORT", "PARTICIPANT"]);
+const FINANCIAL_FILE_TYPES = new Set(["BUDGET", "SPONSOR_DELIVERABLE"]);
+const EVENT_LEVEL_FILE_TYPES = new Set(["REPORT", "METRIC", "OUTCOME"]);
+
+type FileMetadataMode = "write" | "read";
+
+/** Resolve the database parent instead of trusting a browser-supplied label. */
+async function validateEntityParent(
+  db: DbClient,
+  organizationId: string,
+  metadata: FileMetadata,
+  event: { proposalId: string | null } | null,
+) {
+  const entityType = metadata.entityType ?? null;
+  const entityId = metadata.entityId ?? null;
+  if (!entityType) {
+    // Scoped files must have an explicit, allowlisted classification. This
+    // prevents an unlabelled sensitive upload from becoming a generic file.
+    if (metadata.eventId || metadata.proposalId || entityId) notFound("File entity type is required");
+    return;
   }
+  if (!FILE_ENTITY_TYPES.has(entityType)) notFound("File not found");
+  if (entityType === "ORGANIZATION") {
+    if (metadata.eventId || metadata.proposalId || entityId !== organizationId) notFound("File parent does not match the organization");
+    return;
+  }
+  if (entityType === "PROPOSAL") {
+    const proposalId = metadata.proposalId ?? event?.proposalId ?? null;
+    if (!proposalId || entityId !== proposalId) notFound("File parent does not match the proposal");
+    return;
+  }
+  if (!metadata.eventId) notFound("File parent does not match the event");
+  if (!entityId) {
+    // The reporting UI intentionally supports event-level evidence without a
+    // report/metric row. Other entity types always need a concrete parent.
+    if (EVENT_LEVEL_FILE_TYPES.has(entityType)) return;
+    notFound("File entity is required");
+  }
+  if (entityType === "OUTCOME") notFound("File parent does not match the outcome");
+
+  let parent: { id: string } | null = null;
+  if (entityType === "TASK") parent = await db.task.findFirst({ where: { id: entityId, eventId: metadata.eventId }, select: { id: true } });
+  else if (entityType === "INCIDENT") parent = await db.incident.findFirst({ where: { id: entityId, eventId: metadata.eventId }, select: { id: true } });
+  else if (entityType === "REPORT") parent = await db.eventReport.findFirst({ where: { id: entityId, eventId: metadata.eventId }, select: { id: true } });
+  else if (entityType === "METRIC") parent = await db.impactMetric.findFirst({ where: { id: entityId, eventId: metadata.eventId }, select: { id: true } });
+  else if (entityType === "REGISTRATION_IMPORT") parent = await db.registrationImport.findFirst({ where: { id: entityId, eventId: metadata.eventId }, select: { id: true } });
+  else if (entityType === "PARTICIPANT") parent = await db.participant.findFirst({ where: { id: entityId, eventId: metadata.eventId }, select: { id: true } });
+  else if (entityType === "BUDGET") parent = await db.budgetItem.findFirst({ where: { id: entityId, eventId: metadata.eventId }, select: { id: true } });
+  else if (entityType === "SPONSOR_DELIVERABLE") parent = await db.sponsorDeliverable.findFirst({ where: { id: entityId, sponsor: { eventId: metadata.eventId } }, select: { id: true } });
+  if (!parent) notFound("File parent does not match the event");
+}
+
+async function authorizeMetadata(actor: Actor, organizationId: string, metadata: FileMetadata, db: DbClient, mode: FileMetadataMode) {
+  const context = await requireOrganization(actor, organizationId, undefined, db);
+  const entityType = metadata.entityType ?? null;
+  if (entityType && !FILE_ENTITY_TYPES.has(entityType)) notFound("File not found");
+  let event: { id: string; proposalId: string | null } | null = null;
+  let eventAccess: Awaited<ReturnType<typeof requireEvent>> | null = null;
+  if (metadata.eventId) {
+    event = await db.event.findFirst({ where: { id: metadata.eventId, organizationId }, select: { id: true, proposalId: true } });
+    if (!event) notFound("Event not found");
+    if (metadata.proposalId && event.proposalId !== metadata.proposalId) notFound("File parent does not match the event");
+    eventAccess = await requireEvent(actor, event.id, db);
+    if (eventAccess.event.organizationId !== organizationId) notFound("File not found");
+  }
+  let proposalAccess: Awaited<ReturnType<typeof requireProposal>> | null = null;
   if (metadata.proposalId) {
     const proposal = await db.eventProposal.findFirst({ where: { id: metadata.proposalId, organizationId, deletedAt: null }, select: { id: true } });
     if (!proposal) notFound("Proposal not found");
-    const access = await requireProposal(actor, proposal.id, db);
-    const sensitive = metadata.entityType === "REGISTRATION_IMPORT" || metadata.entityType === "PARTICIPANT";
-    const financial = metadata.entityType === "BUDGET" || metadata.entityType === "SPONSOR_DELIVERABLE";
-    if (sensitive && !access.canManage) notFound("File not found");
-    if (financial && !access.canManage && !access.canReview) notFound("File not found");
-    if (!sensitive && !financial && !access.canManage && !access.canReview && !access.canView) notFound("File not found");
+    proposalAccess = await requireProposal(actor, proposal.id, db);
+    if (proposalAccess.proposal.organizationId !== organizationId) notFound("File not found");
   }
-  if (!metadata.eventId && !metadata.proposalId && !hasOrganizationAdmin(context) && !hasOrganizationAudit(context) && !context.memberships.some((m) => m.scopeType === "DEPARTMENT" && ["DEPARTMENT_ADMIN", "AUDITOR"].includes(m.role))) {
-    notFound("File not found");
+  await validateEntityParent(db, organizationId, metadata, event);
+
+  if (!metadata.eventId && !metadata.proposalId) {
+    const canRead = hasOrganizationAdmin(context) || hasOrganizationAudit(context) || context.memberships.some((m) => m.scopeType === "DEPARTMENT" && ["DEPARTMENT_ADMIN", "AUDITOR"].includes(m.role));
+    const canWrite = hasOrganizationAdmin(context) || context.memberships.some((m) => m.scopeType === "DEPARTMENT" && m.role === "DEPARTMENT_ADMIN");
+    if (mode === "write" ? !canWrite : !canRead) notFound("File not found");
+    return context;
+  }
+
+  if (eventAccess) {
+    if (mode === "write") {
+      // Evidence uploads are writes, not read-only event participation.
+      if (!eventAccess.canManage) notFound("File not found");
+    } else if (SENSITIVE_FILE_TYPES.has(entityType ?? "")) {
+      if (!eventAccess.canManage) notFound("File not found");
+    } else if (FINANCIAL_FILE_TYPES.has(entityType ?? "")) {
+      if (!eventAccess.canManage && !eventAccess.canReview && !eventAccess.canViewDepartment) notFound("File not found");
+    } else {
+      const canReadOperationalFile = eventAccess.canAudit || eventAccess.isTeamMember || (eventAccess.isEventMember && !eventAccess.isParticipant);
+      if (!canReadOperationalFile) notFound("File not found");
+    }
+  }
+  if (proposalAccess) {
+    if (mode === "write") {
+      if (!proposalAccess.canManage && !proposalAccess.canReview) notFound("File not found");
+    } else if (SENSITIVE_FILE_TYPES.has(entityType ?? "")) {
+      if (!proposalAccess.canManage) notFound("File not found");
+    } else if (FINANCIAL_FILE_TYPES.has(entityType ?? "") && !proposalAccess.canManage && !proposalAccess.canReview) {
+      notFound("File not found");
+    }
   }
   return context;
 }
@@ -108,7 +189,7 @@ export async function createFileAsset(
 ) {
   assertOrganizationKey(organizationId);
   if (!key.startsWith(`${organizationId}/`)) invalid("File storage key does not belong to this organization");
-  await authorizeMetadata(actor, organizationId, metadata, db);
+  await authorizeMetadata(actor, organizationId, metadata, db, "write");
   const asset = await db.fileAsset.create({
     data: {
       organizationId,
@@ -128,7 +209,7 @@ export async function createFileAsset(
 export async function storePrivateFile(actor: Actor, organizationId: string, input: FileInput, db: DbClient = prisma, metadata: FileMetadata = {}) {
   // Authorize before writing bytes; createFileAsset repeats the check inside
   // the caller's transaction for the final metadata link.
-  await authorizeMetadata(actor, organizationId, metadata, db);
+  await authorizeMetadata(actor, organizationId, metadata, db, "write");
   const written = await writePrivateFile(input, organizationId);
   try {
     return await createFileAsset(actor, organizationId, input, written.key, db, metadata);
@@ -138,29 +219,13 @@ export async function storePrivateFile(actor: Actor, organizationId: string, inp
   }
 }
 
-async function authorizeFileRead(actor: Actor, asset: { organizationId: string; eventId: string | null; proposalId: string | null; entityType: string | null }) {
-  const context = await requireOrganization(actor, asset.organizationId);
-  if (asset.eventId) {
-    const access = await requireEvent(actor, asset.eventId);
-    if (access.event.organizationId !== asset.organizationId) notFound("File not found");
-    if (asset.proposalId && access.event.proposalId !== asset.proposalId) notFound("File not found");
-    if (asset.entityType === "REGISTRATION_IMPORT" || asset.entityType === "PARTICIPANT") {
-      if (!access.canManage) notFound("File not found");
-    } else if (asset.entityType === "BUDGET" || asset.entityType === "SPONSOR_DELIVERABLE") {
-      if (!access.canManage && !access.canReview && !access.canViewDepartment) notFound("File not found");
-    } else if (!access.canManage && !access.canReview && !access.canViewDepartment && !access.canAudit && !access.isTeamMember && !access.isEventMember) {
-      notFound("File not found");
-    }
-  }
-  if (asset.proposalId) {
-    const access = await requireProposal(actor, asset.proposalId);
-    if (access.proposal.organizationId !== asset.organizationId || !access.canView) notFound("File not found");
-    if (["REGISTRATION_IMPORT", "PARTICIPANT"].includes(asset.entityType ?? "") && !access.canManage) notFound("File not found");
-    if (["BUDGET", "SPONSOR_DELIVERABLE"].includes(asset.entityType ?? "") && !access.canManage && !access.canReview) notFound("File not found");
-  }
-  if (!asset.eventId && !asset.proposalId) {
-    if (!hasOrganizationAdmin(context) && !hasOrganizationAudit(context) && !context.memberships.some((m) => m.scopeType === "DEPARTMENT" && ["DEPARTMENT_ADMIN", "AUDITOR"].includes(m.role))) notFound("File not found");
-  }
+async function authorizeFileRead(actor: Actor, asset: { organizationId: string; eventId: string | null; proposalId: string | null; entityType: string | null; entityId: string | null }) {
+  await authorizeMetadata(actor, asset.organizationId, {
+    eventId: asset.eventId,
+    proposalId: asset.proposalId,
+    entityType: asset.entityType,
+    entityId: asset.entityId,
+  }, prisma, "read");
 }
 
 export async function readPrivateFile(actor: Actor, assetId: string) {
@@ -179,40 +244,36 @@ export async function listFiles(actor: Actor, query: { eventId?: string; proposa
   // An unscoped file list is never returned to a browser caller.
   if (!query.eventId && !query.proposalId) return [];
   let organizationId: string;
-  let canManage = false;
-  let canReviewFinancial = false;
-  let proposalOnly = false;
   if (query.eventId) {
     const access = await requireEvent(actor, query.eventId);
     organizationId = access.event.organizationId;
     if (query.proposalId && access.event.proposalId !== query.proposalId) notFound("File parent does not match the event");
-    canManage = access.canManage;
-    canReviewFinancial = access.canManage || access.canReview || access.canViewDepartment;
-    if (access.isParticipant && !access.canManage && !access.canReview && !access.canViewDepartment) return [];
   } else if (query.proposalId) {
     const access = await requireProposal(actor, query.proposalId);
     organizationId = access.proposal.organizationId;
-    canManage = access.canManage;
-    canReviewFinancial = access.canManage || access.canReview;
-    proposalOnly = true;
   } else {
     notFound("File scope is required");
   }
   const assets = await prisma.fileAsset.findMany({
     where: {
       organizationId,
-      ...(proposalOnly ? { eventId: null } : query.eventId ? { eventId: query.eventId } : {}),
+      ...(!query.eventId ? { eventId: null } : { eventId: query.eventId }),
       ...(query.proposalId ? { proposalId: query.proposalId } : {}),
       ...(query.entityType ? { entityType: query.entityType } : {}),
       ...(query.entityId ? { entityId: query.entityId } : {}),
     },
     orderBy: { createdAt: "desc" }, take: 100,
   });
-  return assets.filter((asset) => {
-    if (["REGISTRATION_IMPORT", "PARTICIPANT"].includes(asset.entityType ?? "") && !canManage) return false;
-    if (["BUDGET", "SPONSOR_DELIVERABLE"].includes(asset.entityType ?? "") && !canReviewFinancial) return false;
-    return true;
-  });
+  const visible = [];
+  for (const asset of assets) {
+    try {
+      // Listing and downloading must make exactly the same authorization
+      // decision, including entity parent and participant/financial scope.
+      await authorizeFileRead(actor, asset);
+      visible.push(asset);
+    } catch { /* Do not disclose records outside the caller's scope. */ }
+  }
+  return visible;
 }
 
 export function fileInputJson(asset: { id: string }): Prisma.InputJsonValue { return { fileId: asset.id }; }

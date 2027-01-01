@@ -2,7 +2,7 @@ import { z } from "zod";
 import { prisma } from "../db";
 import { createNotification, recordAudit } from "../audit";
 import { forbidden, invalid, notFound, type Actor } from "../domain";
-import { requireEvent, requireEventRole, requireEventUser, type DbClient } from "../rbac";
+import { canViewEventOperations, requireEvent, requireEventRole, requireEventUser, type DbClient } from "../rbac";
 import { actualScheduleSchema, incidentSchema, incidentUpdateSchema, scheduleSchema, parseInput } from "../validation";
 
 function parse<S extends z.ZodTypeAny>(schema: S, input: unknown): z.infer<S> {
@@ -13,10 +13,6 @@ function parse<S extends z.ZodTypeAny>(schema: S, input: unknown): z.infer<S> {
 
 async function assertEventUser(db: DbClient, organizationId: string, userId: string | null | undefined, eventId: string) {
   await requireEventUser(db, organizationId, eventId, userId);
-}
-
-function canViewOperational(access: Awaited<ReturnType<typeof requireEvent>>) {
-  return access.canManage || access.canReview || access.canViewDepartment || access.isTeamMember || access.canViewClub || (access.isEventMember && !access.isParticipant);
 }
 
 export async function createScheduleItem(actor: Actor, eventId: string, input: unknown) {
@@ -109,14 +105,14 @@ export async function updateIncident(actor: Actor, incidentId: string, input: un
 
 export async function getEventDayOverview(actor: Actor, eventId: string) {
   const access = await requireEvent(actor, eventId);
-  const operational = canViewOperational(access);
+  const operational = canViewEventOperations(access);
   const privileged = access.canManage || access.canReview || access.canViewDepartment;
   const [schedule, tasks, incidents, attendance, participants] = await Promise.all([
     operational ? prisma.scheduleItem.findMany({ where: { eventId }, orderBy: { sequence: "asc" } }) : [],
     operational ? prisma.task.findMany({ where: { eventId, ...(privileged ? {} : { OR: [{ assigneeId: actor.id }, ...(access.teamMembership ? [{ teamId: access.teamMembership.teamId }] : [])] }) }, select: { id: true, status: true, dueAt: true, priority: true } }) : [],
     operational ? prisma.incident.findMany({ where: { eventId, ...(privileged ? {} : { OR: [{ assignedToId: actor.id }, { reportedById: actor.id }] }) }, orderBy: [{ severity: "desc" }, { reportedAt: "desc" }] }) : [],
-    prisma.attendance.findMany({ where: { eventId, status: "CHECKED_IN" }, select: { participantId: true, checkpointKey: true } }),
-    prisma.participant.count({ where: { eventId } }),
+    operational ? prisma.attendance.findMany({ where: { eventId, status: "CHECKED_IN" }, select: { participantId: true, checkpointKey: true } }) : [],
+    operational ? prisma.participant.count({ where: { eventId } }) : 0,
   ]);
   const now = new Date();
   const openIncidents = incidents.filter((incident) => !["RESOLVED", "CLOSED", "WONT_FIX"].includes(incident.status));
@@ -129,11 +125,11 @@ export async function getEventDayOverview(actor: Actor, eventId: string) {
       done: tasks.filter((task) => task.status === "DONE").length,
       overdue: tasks.filter((task) => task.dueAt && task.dueAt < now && !["DONE", "CANCELLED"].includes(task.status)).length,
     },
-    attendance: {
+    attendance: operational ? {
       checkedIn: new Set(attendance.map((record) => record.participantId)).size,
       checkpoints: new Set(attendance.map((record) => record.checkpointKey)).size,
       registered: participants,
-    },
+    } : null,
     incidents: {
       open: openIncidents.length,
       unassignedHigh: openIncidents.filter((incident) => ["HIGH", "CRITICAL"].includes(incident.severity) && !incident.assignedToId).length,
