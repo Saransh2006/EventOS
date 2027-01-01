@@ -1,0 +1,127 @@
+import { describe, expect, it } from "vitest";
+import { prisma } from "@/lib/db";
+import { createApprovedEvent, createFixture } from "./fixtures";
+import { commitRegistrationImport, exportParticipants, previewRegistrationImport } from "@/lib/services/registrations";
+import { checkinParticipant, correctAttendance, createCheckinToken, importAttendanceSpreadsheet, scanCheckinToken } from "@/lib/services/attendance";
+import { createActionItem, createMeeting, createTask, createTeam, updateTaskStatus } from "@/lib/services/planning";
+import { createIncident, createScheduleItem, updateIncident, updateScheduleActual } from "@/lib/services/operations";
+import { createBudgetItem, createSponsor, financeSummary } from "@/lib/services/finance";
+import { closeEvent, getReportPdf, reviewReport, saveReportDraft, submitReport } from "@/lib/services/reporting";
+
+async function eventFixture() {
+  const fixture = await createFixture();
+  const approved = await createApprovedEvent(fixture);
+  return { fixture, ...approved };
+}
+
+describe("registration and attendance integrity", () => {
+  it("previews and commits validated imports without double counting", async () => {
+    const { fixture, event } = await eventFixture();
+    const csv = [
+      "Name,Registration ID,Email",
+      "Alice,A-1,alice@example.test",
+      "Bob,B-2,bob@example.test",
+      "Alice duplicate,A-1,alice-duplicate@example.test",
+      ",C-3,missing-name@example.test",
+      ",,",
+    ].join("\n");
+    const preview = await previewRegistrationImport(fixture.actors.coordinator, event.id, { buffer: Buffer.from(csv), filename: "participants.csv", mimeType: "text/csv" });
+    expect(preview.preview.counts).toEqual({ accepted: 2, duplicate: 1, invalid: 1, skipped: 1 });
+    const committed = await commitRegistrationImport(fixture.actors.coordinator, preview.batch.id);
+    expect(committed.participants).toHaveLength(2);
+    expect(await prisma.participant.count({ where: { eventId: event.id } })).toBe(2);
+    const again = await commitRegistrationImport(fixture.actors.coordinator, preview.batch.id);
+    expect(again.alreadyCommitted).toBe(true);
+    expect(await prisma.participant.count({ where: { eventId: event.id } })).toBe(2);
+    const csvExport = await exportParticipants(fixture.actors.coordinator, event.id);
+    expect(csvExport).toContain("Alice");
+    expect(await prisma.auditEvent.count({ where: { eventId: event.id, action: "participants.exported" } })).toBe(1);
+  });
+
+  it("makes check-in idempotent, audits corrections, and revokes QR tokens", async () => {
+    const { fixture, event } = await eventFixture();
+    const participant = await prisma.participant.create({ data: { eventId: event.id, externalRegistrationId: "A-1", externalRegistrationKey: "a1", name: "Alice" } });
+    const other = await prisma.participant.create({ data: { eventId: event.id, externalRegistrationId: "B-2", externalRegistrationKey: "b2", name: "Bob" } });
+    const fallback = await prisma.participant.create({ data: { eventId: event.id, externalRegistrationId: "C-3", externalRegistrationKey: "c3", name: "Cara" } });
+    const first = await checkinParticipant(fixture.actors.coordinator, event.id, { participantId: participant.id });
+    const second = await checkinParticipant(fixture.actors.coordinator, event.id, { participantId: participant.id });
+    expect(first.alreadyCheckedIn).toBe(false);
+    expect(second.alreadyCheckedIn).toBe(true);
+    expect(await prisma.attendance.count({ where: { eventId: event.id, participantId: participant.id } })).toBe(1);
+    await expect(correctAttendance(fixture.actors.coordinator, first.attendance.id, { status: "ABSENT", reason: "" })).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await correctAttendance(fixture.actors.coordinator, first.attendance.id, { status: "ABSENT", reason: "Wrong registration verified" });
+    expect(await prisma.auditEvent.count({ where: { eventId: event.id, action: "attendance.corrected" } })).toBe(1);
+
+    const token = await createCheckinToken(fixture.actors.coordinator, event.id, { participantId: other.id });
+    const scan = await scanCheckinToken(fixture.actors.coordinator, token.rawToken);
+    expect(scan.alreadyCheckedIn).toBe(false);
+    expect((await scanCheckinToken(fixture.actors.coordinator, token.rawToken)).alreadyCheckedIn).toBe(true);
+    await correctAttendance(fixture.actors.coordinator, scan.attendance.id, { status: "ABSENT", reason: "Token tested out of sequence" });
+    // A scan cannot silently overwrite an audited ABSENT correction.
+    const fresh = await createCheckinToken(fixture.actors.coordinator, event.id, { participantId: other.id });
+    await expect(scanCheckinToken(fixture.actors.coordinator, fresh.rawToken)).rejects.toMatchObject({ code: "CONFLICT" });
+    await correctAttendance(fixture.actors.coordinator, scan.attendance.id, { status: "CHECKED_IN", reason: "Participant returned after correction" });
+    expect((await scanCheckinToken(fixture.actors.coordinator, fresh.rawToken)).alreadyCheckedIn).toBe(true);
+    await prisma.checkinToken.update({ where: { id: fresh.token.id }, data: { revokedAt: new Date() } });
+    await expect(scanCheckinToken(fixture.actors.coordinator, fresh.rawToken)).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+
+    const summary = await importAttendanceSpreadsheet(fixture.actors.coordinator, event.id, { buffer: Buffer.from("Registration ID\nC-3\nUNKNOWN\n"), filename: "attendance.csv" });
+    expect(summary.checkedIn).toBe(1);
+    expect(summary.invalid).toBe(1);
+    expect(fallback.id).toBeDefined();
+  });
+});
+
+describe("planning, operations, finance, and reporting", () => {
+  it("retains task history and meeting action-item links", async () => {
+    const { fixture, event } = await eventFixture();
+    const team = await createTeam(fixture.actors.coordinator, event.id, { name: "Logistics", leadUserId: fixture.coordinator.id });
+    const task = await createTask(fixture.actors.coordinator, event.id, { title: "Prepare hall", teamId: team.id, assigneeId: fixture.coordinator.id, dueAt: new Date("2027-01-01T00:00:00Z") });
+    await updateTaskStatus(fixture.actors.coordinator, task.id, { status: "IN_PROGRESS", note: "Started" });
+    await updateTaskStatus(fixture.actors.coordinator, task.id, { status: "DONE", note: "Complete" });
+    expect(await prisma.taskHistory.count({ where: { taskId: task.id } })).toBe(3);
+    const meeting = await createMeeting(fixture.actors.coordinator, event.id, { title: "Planning meeting", meetingAt: new Date(), attendeeIds: [fixture.coordinator.id] });
+    const action = await createActionItem(fixture.actors.coordinator, meeting.id, { title: "Print signs", decisionText: "Print directional signs", ownerId: fixture.coordinator.id });
+    expect(action.task.sourceMeetingId).toBe(meeting.id);
+    expect(action.actionItem.taskId).toBe(action.task.id);
+  });
+
+  it("separates plans from actuals and requires incident resolution notes", async () => {
+    const { fixture, event } = await eventFixture();
+    const schedule = await createScheduleItem(fixture.actors.coordinator, event.id, { title: "Opening", plannedStartAt: new Date("2027-02-10T09:00:00Z"), plannedEndAt: new Date("2027-02-10T10:00:00Z"), sequence: 1 });
+    const updated = await updateScheduleActual(fixture.actors.coordinator, schedule.item.id, { actualStartAt: new Date("2027-02-10T09:15:00Z"), actualEndAt: new Date("2027-02-10T10:15:00Z"), status: "COMPLETED" });
+    expect(updated.plannedStartAt).toEqual(schedule.item.plannedStartAt);
+    expect(updated.actualStartAt).not.toEqual(updated.plannedStartAt);
+    const incident = await createIncident(fixture.actors.coordinator, event.id, { title: "Projector failure", description: "Projector will not power on", category: "TECHNICAL", severity: "HIGH" });
+    await expect(updateIncident(fixture.actors.coordinator, incident.id, { status: "RESOLVED", resolutionNotes: "" })).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    const resolved = await updateIncident(fixture.actors.coordinator, incident.id, { status: "RESOLVED", resolutionNotes: "Replaced cable and tested projector" });
+    expect(resolved.resolvedAt).toBeInstanceOf(Date);
+  });
+
+  it("keeps missing finance values null and produces a versioned report PDF", async () => {
+    const { fixture, event } = await eventFixture();
+    const empty = await financeSummary(fixture.actors.coordinator, event.id);
+    expect(empty.budget.estimateTotalMinor).toBeNull();
+    expect(empty.budget.actualTotalMinor).toBeNull();
+    await createBudgetItem(fixture.actors.coordinator, event.id, { itemType: "ESTIMATE", category: "Venue", description: "Hall", amountMinor: 10000, currency: "INR" });
+    await createBudgetItem(fixture.actors.coordinator, event.id, { itemType: "ACTUAL", category: "Venue", description: "Hall", amountMinor: 4000, currency: "INR" });
+    await createSponsor(fixture.actors.coordinator, event.id, { name: "Sponsor", contributionType: "CASH", committedValueMinor: 5000, receivedValueMinor: 2000, currency: "INR" });
+    const finance = await financeSummary(fixture.actors.coordinator, event.id);
+    expect(finance.budget.varianceMinor).toBe(-6000);
+    expect(finance.sponsors.committedValueMinor).toBe(5000);
+    expect(finance.sponsors.receivedValueMinor).toBe(2000);
+
+    const participant = await prisma.participant.create({ data: { eventId: event.id, externalRegistrationId: "A-1", externalRegistrationKey: "a1", name: "Alice" } });
+    await checkinParticipant(fixture.actors.coordinator, event.id, { participantId: participant.id });
+    const narrative = { eventSummary: "The event was delivered.", outcomes: "Students built prototypes.", learningBenefits: "Practical skills", feedbackSummary: "Positive feedback", lessonsLearned: "Start setup earlier" };
+    const draft = await saveReportDraft(fixture.actors.clubAdmin, event.id, { narrative });
+    const submitted = await submitReport(fixture.actors.clubAdmin, event.id);
+    expect(submitted.versionNumber).toBe(draft.versionNumber);
+    await reviewReport(fixture.actors.reviewer, submitted.id, { decision: "ACCEPTED", comments: "Accepted" });
+    const closed = await closeEvent(fixture.actors.clubAdmin, event.id);
+    expect(closed.event.status).toBe("CLOSED");
+    const pdf = await getReportPdf(fixture.actors.reviewer, submitted.id);
+    expect(pdf.subarray(0, 4).toString()).toBe("%PDF");
+    expect(pdf.length).toBeGreaterThan(1000);
+  });
+});

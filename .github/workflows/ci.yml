@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    env:
+      # The sandbox has no Prisma engine download endpoint. Generation and
+      # typechecking do not need a running database; tests apply the SQL directly.
+      PRISMA_SCHEMA_ENGINE_BINARY: /bin/true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run db:schema:check
+      - name: Apply SQLite migration smoke test
+        run: SQLITE_PATH=/tmp/eventos-ci.db node scripts/apply-sqlite-migration.mjs
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  postgres-schema:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run db:schema:check
+      - name: Generate and typecheck PostgreSQL client
+        env:
+          PRISMA_SCHEMA: prisma/schema.postgresql.prisma
+          PRISMA_MIGRATIONS_PATH: prisma/migrations-postgresql
+          DATABASE_URL: postgresql://user:password@localhost:5432/eventos
+          PRISMA_SCHEMA_ENGINE_BINARY: /bin/true
+        run: npm run typecheck

@@ -1,0 +1,747 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// Status and role values are strings intentionally: the same schema works on
+// SQLite (local development/tests) and PostgreSQL (production). Domain validators
+// in src/lib/domain.ts define the allowed values.
+
+model Organization {
+  id           String    @id @default(uuid())
+  name         String
+  slug         String    @unique
+  timezone     String    @default("Asia/Kolkata")
+  contactEmail String?
+  logoFileId   String?
+  status       String    @default("ACTIVE")
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  deletedAt    DateTime?
+
+  departments  Department[]
+  clubs        Club[]
+  memberships  Membership[]
+  proposals    EventProposal[]
+  events       Event[]
+  notifications Notification[]
+  auditEvents  AuditEvent[]
+  fileAssets   FileAsset[]
+  invitations  Invitation[]
+
+  @@index([status])
+}
+
+model Department {
+  id             String   @id @default(uuid())
+  organizationId String
+  name           String
+  code           String
+  reviewerPolicy String?
+  status         String   @default("ACTIVE")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  deletedAt      DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  clubs        Club[]
+  proposals    EventProposal[]
+
+  @@unique([organizationId, code])
+  @@index([organizationId])
+}
+
+model Club {
+  id             String   @id @default(uuid())
+  organizationId String
+  departmentId   String
+  name           String
+  description    String?
+  status         String   @default("ACTIVE")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  deletedAt      DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  department   Department   @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  proposals    EventProposal[]
+
+  @@index([organizationId])
+  @@index([departmentId])
+}
+
+model User {
+  id               String    @id @default(uuid())
+  fullName         String
+  email            String    @unique
+  phone            String?
+  authProviderId   String?
+  passwordHash     String?
+  accountStatus    String    @default("ACTIVE")
+  sessionVersion   Int       @default(0)
+  resetTokenHash   String?
+  resetTokenExpires DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  deletedAt        DateTime?
+
+  @@index([accountStatus])
+}
+
+model Membership {
+  id             String    @id @default(uuid())
+  userId         String
+  organizationId String
+  scopeType      String // ORGANIZATION | DEPARTMENT | CLUB | TEAM | EVENT
+  scopeId        String
+  role           String // PLATFORM_ADMIN | ORG_ADMIN | DEPARTMENT_ADMIN | REVIEWER | CLUB_ADMIN | COORDINATOR | VOLUNTEER
+  status         String    @default("ACTIVE") // INVITED | ACTIVE | SUSPENDED | DEACTIVATED
+  invitedById    String?
+  joinedAt       DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, organizationId, scopeType, scopeId, role])
+  @@index([organizationId, scopeType, scopeId])
+  @@index([userId, status])
+}
+
+model Invitation {
+  id             String    @id @default(uuid())
+  organizationId String
+  email          String
+  tokenHash      String    @unique
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  invitedById    String?
+  role           String
+  scopeType      String
+  scopeId        String
+  createdAt      DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+
+  @@index([organizationId, email])
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+}
+
+model EventProposal {
+  id                   String    @id @default(uuid())
+  organizationId       String
+  departmentId         String
+  clubId               String
+  title                String
+  summary              String
+  description          String
+  objectives           String
+  eventType            String
+  proposedStartAt      DateTime?
+  proposedEndAt        DateTime?
+  venue                String
+  organizer            String
+  targetAudience       String
+  expectedAttendance   Int       @default(0)
+  capacity             Int?
+  eligibility          String
+  benefits             String
+  learningOutcomes     String
+  agendaJson           Json?
+  guestsJson           Json?
+  sponsorsJson         Json?
+  budgetJson           Json?
+  resourcesRequested   String
+  institutionalBenefits String
+  riskLogistics        String
+  declarationJson      Json?
+  status               String    @default("DRAFT") // DRAFT | SUBMITTED | CHANGES_REQUESTED | APPROVED | REJECTED
+  currentVersionId     String?
+  createdById          String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+  deletedAt            DateTime?
+
+  organization       Organization    @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  department         Department      @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+  club               Club            @relation(fields: [clubId], references: [id], onDelete: Restrict)
+  versions           ProposalVersion[]
+  approvalActions    ApprovalAction[]
+  comments           ProposalComment[]
+  fileAssets           FileAsset[]
+  events               Event[]
+  notifications        Notification[]
+
+  @@index([organizationId, status])
+  @@index([departmentId, status])
+  @@index([clubId])
+}
+
+model ProposalVersion {
+  id              String    @id @default(uuid())
+  proposalId      String
+  versionNumber   Int
+  contentSnapshot Json
+  status          String    @default("DRAFT") // DRAFT | SUBMITTED | CHANGES_REQUESTED | APPROVED | REJECTED
+  submittedAt     DateTime?
+  submittedById   String?
+  createdById     String?
+  createdAt       DateTime  @default(now())
+
+  proposal        EventProposal     @relation(fields: [proposalId], references: [id], onDelete: Restrict)
+  approvalActions ApprovalAction[]
+  comments        ProposalComment[]
+  approvedEvents  Event[]            @relation("ApprovedProposalVersion")
+
+  @@unique([proposalId, versionNumber])
+  @@index([proposalId, createdAt])
+}
+
+model ApprovalAction {
+  id                String   @id @default(uuid())
+  proposalId        String
+  proposalVersionId String
+  reviewerId        String
+  decision          String // APPROVED | REJECTED | CHANGES_REQUESTED
+  comments          String?
+  stage             String   @default("department")
+  decidedAt         DateTime @default(now())
+
+  proposal        EventProposal   @relation(fields: [proposalId], references: [id], onDelete: Restrict)
+  proposalVersion ProposalVersion @relation(fields: [proposalVersionId], references: [id], onDelete: Restrict)
+
+  @@index([proposalId, proposalVersionId])
+  @@index([reviewerId, decidedAt])
+}
+
+model ProposalComment {
+  id                String    @id @default(uuid())
+  proposalId        String
+  proposalVersionId String
+  sectionKey        String?
+  authorId          String
+  body              String
+  createdAt         DateTime  @default(now())
+  resolvedAt        DateTime?
+
+  proposal        EventProposal   @relation(fields: [proposalId], references: [id], onDelete: Restrict)
+  proposalVersion ProposalVersion @relation(fields: [proposalVersionId], references: [id], onDelete: Restrict)
+
+  @@index([proposalId, createdAt])
+  @@index([proposalVersionId])
+}
+
+model Event {
+  id                          String    @id @default(uuid())
+  organizationId              String
+  proposalId                  String
+  approvedProposalVersionId   String
+  title                       String
+  eventCode                   String
+  status                      String    @default("PLANNING") // PLANNING | READY | LIVE | COMPLETED | CLOSED | CANCELLED
+  startAt                     DateTime?
+  endAt                       DateTime?
+  venue                       String
+  ownerId                     String?
+  closureWaiverJson           Json?
+  closedAt                    DateTime?
+  closedById                  String?
+  createdAt                   DateTime  @default(now())
+  updatedAt                   DateTime  @updatedAt
+
+  organization            Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  proposal                EventProposal     @relation(fields: [proposalId], references: [id], onDelete: Restrict)
+  approvedProposalVersion ProposalVersion   @relation("ApprovedProposalVersion", fields: [approvedProposalVersionId], references: [id], onDelete: Restrict)
+  fileAssets              FileAsset[]
+  teams                   Team[]
+  tasks                   Task[]
+  meetings                Meeting[]
+  registrationImports     RegistrationImport[]
+  participants            Participant[]
+  attendances             Attendance[]
+  checkinTokens           CheckinToken[]
+  sessions                Session[]
+  scheduleItems           ScheduleItem[]
+  incidents               Incident[]
+  sponsors                Sponsor[]
+  budgetItems             BudgetItem[]
+  impactMetrics           ImpactMetric[]
+  reports                 EventReport[]
+  notifications           Notification[]
+  auditEvents             AuditEvent[]
+
+  @@unique([organizationId, eventCode])
+  @@index([organizationId, status])
+  @@index([proposalId])
+  @@index([approvedProposalVersionId])
+}
+
+model Team {
+  id          String   @id @default(uuid())
+  eventId     String
+  name        String
+  leadUserId  String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  event        Event              @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  memberships  TeamMembership[]
+  tasks        Task[]
+
+  @@unique([eventId, name])
+  @@index([eventId])
+}
+
+model TeamMembership {
+  id       String   @id @default(uuid())
+  teamId   String
+  userId   String
+  role     String   @default("MEMBER")
+  joinedAt DateTime @default(now())
+
+  team Team @relation(fields: [teamId], references: [id], onDelete: Restrict)
+
+  @@unique([teamId, userId])
+  @@index([userId])
+}
+
+model Task {
+  id              String    @id @default(uuid())
+  eventId         String
+  teamId          String?
+  title           String
+  description     String?
+  assigneeId      String?
+  priority        String    @default("MEDIUM") // LOW | MEDIUM | HIGH | URGENT
+  status          String    @default("TODO") // TODO | IN_PROGRESS | BLOCKED | DONE | CANCELLED
+  dueAt           DateTime?
+  sourceMeetingId String?
+  createdById     String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  event       Event           @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  team        Team?           @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  histories   TaskHistory[]
+  comments    TaskComment[]
+  actionItems ActionItem[]
+
+  @@index([eventId, status, dueAt])
+  @@index([assigneeId, status])
+}
+
+model TaskHistory {
+  id         String   @id @default(uuid())
+  taskId     String
+  changedById String?
+  oldStatus  String?
+  newStatus  String
+  note       String?
+  createdAt  DateTime @default(now())
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Restrict)
+
+  @@index([taskId, createdAt])
+}
+
+model TaskComment {
+  id        String   @id @default(uuid())
+  taskId    String
+  authorId  String
+  body      String
+  createdAt DateTime @default(now())
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Restrict)
+
+  @@index([taskId, createdAt])
+}
+
+model Meeting {
+  id          String    @id @default(uuid())
+  eventId     String
+  title       String
+  meetingAt   DateTime
+  location    String?
+  agenda      String?
+  notes       String?
+  decisions   String?
+  createdById String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  event       Event              @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  attendees   MeetingAttendee[]
+  actionItems ActionItem[]
+
+  @@index([eventId, meetingAt])
+}
+
+model MeetingAttendee {
+  id               String  @id @default(uuid())
+  meetingId        String
+  userId           String
+  attendanceStatus String  @default("PRESENT") // PRESENT | ABSENT | DECLINED
+
+  meeting Meeting @relation(fields: [meetingId], references: [id], onDelete: Restrict)
+
+  @@unique([meetingId, userId])
+}
+
+model ActionItem {
+  id          String    @id @default(uuid())
+  meetingId   String
+  taskId      String
+  decisionText String
+  ownerId     String?
+  dueAt       DateTime?
+  createdAt   DateTime  @default(now())
+
+  meeting Meeting @relation(fields: [meetingId], references: [id], onDelete: Restrict)
+  task    Task    @relation(fields: [taskId], references: [id], onDelete: Restrict)
+
+  @@index([meetingId])
+  @@index([taskId])
+}
+
+model RegistrationImport {
+  id           String    @id @default(uuid())
+  eventId      String
+  sourceName   String
+  fileId       String?
+  importedById String?
+  importedAt   DateTime  @default(now())
+  rowCountsJson Json?
+  mappingJson  Json?
+  rowsJson     Json?
+  sourceRowsJson Json?
+  status       String    @default("PREVIEW") // PREVIEW | COMPLETED | FAILED | CANCELLED
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  event       Event         @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  file        FileAsset?    @relation(fields: [fileId], references: [id], onDelete: Restrict)
+  participants Participant[]
+
+  @@index([eventId, importedAt])
+}
+
+model Participant {
+  id                      String    @id @default(uuid())
+  eventId                 String
+  externalRegistrationId  String?
+  externalRegistrationKey String?
+  name                    String
+  email                   String?
+  phone                   String?
+  affiliation             String?
+  department              String?
+  year                    String?
+  registrationStatus      String    @default("REGISTERED") // REGISTERED | CANCELLED | WAITLISTED | CHECKED_IN
+  sourceImportId          String?
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
+
+  event        Event               @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  sourceImport RegistrationImport? @relation(fields: [sourceImportId], references: [id], onDelete: Restrict)
+  attendances  Attendance[]
+  checkinTokens CheckinToken[]
+
+  @@unique([eventId, externalRegistrationKey])
+  @@index([eventId, registrationStatus])
+  @@index([eventId, name])
+}
+
+model CheckinToken {
+  id            String    @id @default(uuid())
+  eventId       String
+  participantId String
+  sessionId     String?
+  checkpointKey String    @default("event")
+  tokenHash     String    @unique
+  revokedAt     DateTime?
+  lastUsedAt    DateTime?
+  createdAt     DateTime  @default(now())
+
+  event       Event       @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  participant Participant @relation(fields: [participantId], references: [id], onDelete: Restrict)
+  session     Session?    @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+
+  @@index([eventId, participantId])
+  @@index([tokenHash, revokedAt])
+}
+
+model Session {
+  id        String   @id @default(uuid())
+  eventId   String
+  title     String
+  startAt   DateTime
+  endAt     DateTime
+  venue     String?
+  createdAt DateTime @default(now())
+
+  event       Event        @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  attendances Attendance[]
+  checkinTokens CheckinToken[]
+
+  @@index([eventId, startAt])
+}
+
+model Attendance {
+  id              String    @id @default(uuid())
+  eventId         String
+  participantId   String
+  sessionId       String?
+  checkpointKey   String    @default("event")
+  status          String    @default("CHECKED_IN") // CHECKED_IN | ABSENT | CANCELLED
+  checkedInAt     DateTime?
+  checkedInById   String?
+  method          String    @default("MANUAL") // MANUAL | QR | SPREADSHEET
+  correctionReason String?
+  correctedAt     DateTime?
+  correctedById   String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  event         Event         @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  participant   Participant   @relation(fields: [participantId], references: [id], onDelete: Restrict)
+  session       Session?      @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+
+  @@unique([eventId, participantId, checkpointKey])
+  @@index([eventId, status])
+  @@index([participantId, checkpointKey])
+}
+
+model ScheduleItem {
+  id              String    @id @default(uuid())
+  eventId         String
+  title           String
+  plannedStartAt  DateTime
+  plannedEndAt    DateTime
+  actualStartAt   DateTime?
+  actualEndAt     DateTime?
+  location        String?
+  ownerId         String?
+  status          String    @default("PLANNED") // PLANNED | IN_PROGRESS | COMPLETED | CANCELLED
+  sequence        Int       @default(0)
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  event Event @relation(fields: [eventId], references: [id], onDelete: Restrict)
+
+  @@index([eventId, sequence])
+}
+
+model Incident {
+  id               String    @id @default(uuid())
+  eventId          String
+  title            String
+  description      String
+  category         String
+  severity         String    // LOW | MEDIUM | HIGH | CRITICAL
+  status           String    @default("OPEN") // OPEN | ACKNOWLEDGED | IN_PROGRESS | RESOLVED | CLOSED | WONT_FIX
+  reportedById     String
+  assignedToId     String?
+  reportedAt       DateTime  @default(now())
+  resolvedAt       DateTime?
+  resolutionNotes  String?
+  closureException String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  event Event @relation(fields: [eventId], references: [id], onDelete: Restrict)
+
+  @@index([eventId, status, severity])
+  @@index([assignedToId, status])
+}
+
+model Sponsor {
+  id                  String   @id @default(uuid())
+  eventId             String
+  name                String
+  contact             String?
+  contributionType    String   // CASH | IN_KIND | OTHER
+  committedValueMinor Int?
+  receivedValueMinor  Int?
+  inKindValueMinor    Int?
+  currency            String   @default("INR")
+  inKindDescription   String?
+  agreedBenefits      String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  event       Event                 @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  deliverables SponsorDeliverable[]
+
+  @@index([eventId])
+}
+
+model SponsorDeliverable {
+  id            String    @id @default(uuid())
+  sponsorId     String
+  description   String
+  status        String    @default("PLANNED") // PLANNED | IN_PROGRESS | DELIVERED
+  dueAt         DateTime?
+  deliveredAt   DateTime?
+  evidenceFileId String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  sponsor Sponsor @relation(fields: [sponsorId], references: [id], onDelete: Restrict)
+
+  @@index([sponsorId, status])
+}
+
+model BudgetItem {
+  id             String   @id @default(uuid())
+  eventId        String
+  itemType       String   // ESTIMATE | ACTUAL
+  category       String
+  description    String
+  amountMinor    Int
+  currency       String
+  entryDate      DateTime?
+  evidenceFileId String?
+  enteredById    String?
+  createdAt      DateTime @default(now())
+
+  event Event @relation(fields: [eventId], references: [id], onDelete: Restrict)
+
+  @@index([eventId, itemType, category])
+}
+
+model ImpactMetric {
+  id                String   @id @default(uuid())
+  eventId           String
+  metricKey         String
+  label             String
+  plannedValue      Int?
+  actualValue       Int?
+  unit              String
+  source            String?
+  verificationStatus String  @default("NOT_PROVIDED") // VERIFIED | SELF_REPORTED | ESTIMATED | NOT_PROVIDED
+  notes             String?
+  updatedById       String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  event Event @relation(fields: [eventId], references: [id], onDelete: Restrict)
+
+  @@unique([eventId, metricKey])
+  @@index([eventId, verificationStatus])
+}
+
+model EventReport {
+  id              String    @id @default(uuid())
+  eventId         String
+  versionNumber   Int
+  status          String    @default("DRAFT") // DRAFT | SUBMITTED | CHANGES_REQUESTED | ACCEPTED | INCOMPLETE
+  narrativeJson   Json
+  generatedFileId String?
+  submittedById   String?
+  submittedAt     DateTime?
+  reviewedById    String?
+  reviewComments  String?
+  reviews         ReportReview[]
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  event Event @relation(fields: [eventId], references: [id], onDelete: Restrict)
+
+  @@unique([eventId, versionNumber])
+  @@index([eventId, status])
+}
+
+model ReportReview {
+  id        String   @id @default(uuid())
+  reportId  String
+  reviewerId String
+  decision  String
+  comments  String?
+  createdAt DateTime @default(now())
+
+  report EventReport @relation(fields: [reportId], references: [id], onDelete: Restrict)
+
+  @@index([reportId, createdAt])
+  @@index([reviewerId, createdAt])
+}
+
+model FileAsset {
+  id               String   @id @default(uuid())
+  organizationId   String
+  eventId          String?
+  proposalId       String?
+  entityType       String?  // PROPOSAL | TASK | INCIDENT | REPORT | METRIC | BUDGET | SPONSOR_DELIVERABLE
+  entityId         String?
+  claimKey         String?
+  storageKey       String   @unique
+  originalFilename String
+  mimeType         String
+  sizeBytes        Int
+  uploadedById     String?
+  createdAt        DateTime @default(now())
+
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  event            Event?            @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  proposal         EventProposal?    @relation(fields: [proposalId], references: [id], onDelete: Restrict)
+  registrationImports RegistrationImport[]
+
+  @@index([organizationId, createdAt])
+  @@index([eventId, entityType, entityId])
+  @@index([proposalId, entityType, entityId])
+}
+
+model Notification {
+  id              String    @id @default(uuid())
+  recipientUserId String
+  organizationId  String
+  eventId         String?
+  proposalId      String?
+  type            String
+  title           String
+  body            String
+  readAt          DateTime?
+  createdAt       DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  event        Event?        @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  proposal     EventProposal? @relation(fields: [proposalId], references: [id], onDelete: Restrict)
+
+  @@index([recipientUserId, readAt])
+  @@index([organizationId, createdAt])
+  @@index([proposalId, createdAt])
+}
+
+model AuditEvent {
+  id           String    @id @default(uuid())
+  organizationId String
+  actorId      String?
+  eventId      String?
+  action       String
+  entityType   String
+  entityId     String
+  beforeJson   Json?
+  afterJson    Json?
+  ipMetadata   Json?
+  createdAt    DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  event        Event?       @relation(fields: [eventId], references: [id], onDelete: Restrict)
+
+  @@index([organizationId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([entityType, entityId])
+}
