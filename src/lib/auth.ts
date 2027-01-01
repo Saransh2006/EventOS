@@ -29,10 +29,39 @@ function recordFailure(key: string) {
   if (current) current.count += 1;
 }
 
+function previewCookie(name: string, maxAge?: number) {
+  return {
+    name,
+    options: {
+      httpOnly: true,
+      sameSite: "none" as const,
+      path: "/",
+      secure: true,
+      ...(maxAge === undefined ? {} : { maxAge }),
+    },
+  };
+}
+
 export const authOptions: NextAuthOptions = {
   secret: process.env.NEXTAUTH_SECRET ?? process.env.AUTH_SECRET,
   session: { strategy: "jwt", maxAge: 8 * 60 * 60 },
   pages: { signIn: "/login" },
+  // Arena embeds the preview in a cross-origin iframe. Lax cookies are not
+  // sent with its auth fetches, so use Secure None cookies only for that
+  // HTTPS preview. The getter is evaluated by NextAuth at request time.
+  get cookies() {
+    if (!process.env.E2B_SANDBOX_ID || !process.env.NEXTAUTH_URL?.startsWith("https://")) {
+      return undefined;
+    }
+    return {
+      sessionToken: previewCookie("__Secure-next-auth.session-token"),
+      callbackUrl: previewCookie("__Secure-next-auth.callback-url"),
+      csrfToken: previewCookie("__Host-next-auth.csrf-token"),
+      pkceCodeVerifier: previewCookie("__Secure-next-auth.pkce.code_verifier", 60 * 15),
+      state: previewCookie("__Secure-next-auth.state", 60 * 15),
+      nonce: previewCookie("__Secure-next-auth.nonce", 60 * 15),
+    };
+  },
   providers: [
     CredentialsProvider({
       name: "Email and password",
