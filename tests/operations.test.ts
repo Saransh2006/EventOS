@@ -93,6 +93,24 @@ describe("registration and attendance integrity", () => {
     expect(committed.participants[0].name).toBe("Alice");
   });
 
+  it("notifies other event managers once when an import completes", async () => {
+    const { fixture, event } = await eventFixture();
+    const preview = await previewRegistrationImport(fixture.actors.coordinator, event.id, {
+      buffer: Buffer.from("Name,Registration ID,Email\nAlice,A-1,alice@example.test\nBob,B-2,bob@example.test\n"),
+      filename: "participants.csv",
+      mimeType: "text/csv",
+    });
+    await commitRegistrationImport(fixture.actors.coordinator, preview.batch.id);
+    const notifications = await prisma.notification.findMany({ where: { eventId: event.id, type: "registration.imported" } });
+    expect(notifications.map((notification) => notification.recipientUserId).sort()).toEqual([fixture.admin.id, fixture.clubAdmin.id].sort());
+    expect(notifications.every((notification) => notification.body.includes("2 participants imported"))).toBe(true);
+    expect(notifications.every((notification) => !notification.body.includes("alice@example.test"))).toBe(true);
+    await commitRegistrationImport(fixture.actors.coordinator, preview.batch.id);
+    expect(await prisma.notification.count({ where: { eventId: event.id, type: "registration.imported" } })).toBe(2);
+    expect(await prisma.notification.count({ where: { eventId: event.id, type: "registration.imported", recipientUserId: fixture.reviewer.id } })).toBe(0);
+    expect(await prisma.notification.count({ where: { eventId: event.id, type: "registration.imported", recipientUserId: fixture.otherAdmin.id } })).toBe(0);
+  });
+
   it("makes check-in idempotent, audits corrections, and revokes QR tokens", async () => {
     const { fixture, event } = await eventFixture();
     const participant = await prisma.participant.create({ data: { eventId: event.id, externalRegistrationId: "A-1", externalRegistrationKey: "a1", name: "Alice" } });

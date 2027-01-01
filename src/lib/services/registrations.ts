@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { prisma } from "../db";
-import { recordAudit } from "../audit";
+import { createNotification, recordAudit } from "../audit";
 import {
   conflict,
   invalid,
@@ -166,6 +166,39 @@ function reconcileRows(preview: ImportPreview, existing: ExistingParticipant[]):
   return { ...preview, rows, counts };
 }
 
+async function notifyImportManagers(
+  db: DbClient,
+  access: Awaited<ReturnType<typeof requireEventRole>>,
+  actor: Actor,
+  batch: { sourceName: string },
+  created: number,
+) {
+  const managers = await db.membership.findMany({
+    where: {
+      organizationId: access.event.organizationId,
+      status: "ACTIVE",
+      OR: [
+        { scopeType: "ORGANIZATION", scopeId: access.event.organizationId, role: { in: ["ORG_ADMIN", "PLATFORM_ADMIN"] } },
+        { scopeType: "CLUB", scopeId: access.event.proposal.clubId, role: { in: ["CLUB_ADMIN", "COORDINATOR"] } },
+        { scopeType: "EVENT", scopeId: access.event.id, role: { in: ["ORG_ADMIN", "CLUB_ADMIN", "COORDINATOR"] } },
+      ],
+    },
+    select: { userId: true },
+    distinct: ["userId"],
+  });
+  for (const manager of managers) {
+    if (manager.userId === actor.id) continue;
+    await createNotification({
+      recipientUserId: manager.userId,
+      organizationId: access.event.organizationId,
+      eventId: access.event.id,
+      type: "registration.imported",
+      title: "Participant import completed",
+      body: `${created} participant${created === 1 ? "" : "s"} imported from ${batch.sourceName} into ${access.event.title}.`,
+    }, db);
+  }
+}
+
 export async function commitRegistrationImport(actor: Actor, batchId: string) {
   return prisma.$transaction(async (db) => {
     const batch = await db.registrationImport.findUnique({ where: { id: batchId }, include: { event: true } });
@@ -205,6 +238,7 @@ export async function commitRegistrationImport(actor: Actor, batchId: string) {
       data: { status: "COMPLETED", mappingJson: jsonInput(reconciled.mapping), rowsJson: jsonInput(reconciled), rowCountsJson: jsonInput(reconciled.counts) },
     });
     await recordAudit({ organizationId: access.event.organizationId, eventId: batch.eventId, actorId: actor.id, action: "registration.imported", entityType: "RegistrationImport", entityId: batch.id, before: { status: batch.status }, after: { status: "COMPLETED", counts: reconciled.counts, created: created.length } }, db);
+    await notifyImportManagers(db, access, actor, batch, created.length);
     return { batch: updatedBatch, participants: created, alreadyCommitted: false };
   });
 }
