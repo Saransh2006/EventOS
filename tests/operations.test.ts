@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { prisma } from "@/lib/db";
 import { createApprovedEvent, createFixture } from "./fixtures";
-import { commitRegistrationImport, exportParticipants, previewRegistrationImport, registrationSummary } from "@/lib/services/registrations";
+import { commitRegistrationImport, exportParticipants, previewRegistrationImport, remapRegistrationImport, registrationSummary } from "@/lib/services/registrations";
 import { attendanceSummary, checkinParticipant, correctAttendance, createCheckinToken, importAttendanceSpreadsheet, scanCheckinToken } from "@/lib/services/attendance";
 import { createActionItem, createMeeting, createTask, createTeam, updateTaskStatus } from "@/lib/services/planning";
 import { createIncident, createScheduleItem, getEventDayOverview, updateIncident, updateScheduleActual } from "@/lib/services/operations";
@@ -37,6 +37,78 @@ describe("registration and attendance integrity", () => {
     const csvExport = await exportParticipants(fixture.actors.coordinator, event.id);
     expect(csvExport).toContain("Alice");
     expect(await prisma.auditEvent.count({ where: { eventId: event.id, action: "participants.exported" } })).toBe(1);
+  });
+
+  it("revalidates stored rows when an import mapping changes", async () => {
+    const { fixture, event } = await eventFixture();
+    const csv = [
+      "Name,Registration ID,Email Address,Learner,Enrollment",
+      "Alice,A-1,alice@example.test,Alice Learner,AL-1",
+      "Bob,B-2,bob@example.test,Bob Learner,BL-2",
+    ].join("\n");
+    const preview = await previewRegistrationImport(fixture.actors.coordinator, event.id, { buffer: Buffer.from(csv), filename: "participants.csv", mimeType: "text/csv" });
+    expect(preview.preview.headers).toEqual(["Name", "Registration ID", "Email Address", "Learner", "Enrollment"]);
+    expect(preview.preview.counts.accepted).toBe(2);
+
+    const remapped = await remapRegistrationImport(fixture.actors.coordinator, preview.batch.id, { name: "Learner", registrationId: "Enrollment", email: "Email Address", phone: "", department: "" });
+    expect(remapped.preview.mapping).toEqual({ name: "Learner", registrationId: "Enrollment", email: "Email Address" });
+    expect(remapped.preview.counts.accepted).toBe(2);
+    expect(remapped.preview.rows[0].data).toMatchObject({ name: "Alice Learner", registrationId: "AL-1", email: "alice@example.test" });
+    await expect(remapRegistrationImport(fixture.actors.coordinator, preview.batch.id, { name: "Missing", registrationId: "Enrollment" })).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(remapRegistrationImport(fixture.actors.reviewer, preview.batch.id, { name: "Learner", registrationId: "Enrollment" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    const committed = await commitRegistrationImport(fixture.actors.coordinator, preview.batch.id);
+    expect(committed.participants.map((participant) => participant.externalRegistrationId)).toEqual(["AL-1", "BL-2"]);
+    await expect(remapRegistrationImport(fixture.actors.coordinator, preview.batch.id, { name: "Learner", registrationId: "Enrollment" })).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(await prisma.auditEvent.count({ where: { eventId: event.id, action: "registration.import_remapped" } })).toBe(1);
+  });
+
+  it("rechecks contact duplicates when committing an import", async () => {
+    const { fixture, event } = await eventFixture();
+    const preview = await previewRegistrationImport(fixture.actors.coordinator, event.id, {
+      buffer: Buffer.from("Name,Registration ID,Email\nAlice,A-1,alice@example.test\n"),
+      filename: "participants.csv",
+      mimeType: "text/csv",
+    });
+    await prisma.participant.create({ data: { eventId: event.id, name: "Existing Participant", externalRegistrationId: "OLD-1", externalRegistrationKey: "old1", email: "alice@example.test" } });
+    const committed = await commitRegistrationImport(fixture.actors.coordinator, preview.batch.id);
+    expect(committed.participants).toHaveLength(0);
+    expect(committed.batch.rowCountsJson).toMatchObject({ accepted: 0, duplicate: 1 });
+    expect(await prisma.participant.count({ where: { eventId: event.id } })).toBe(1);
+  });
+
+  it("uses saved source rows instead of a stale preview payload at commit", async () => {
+    const { fixture, event } = await eventFixture();
+    const preview = await previewRegistrationImport(fixture.actors.coordinator, event.id, {
+      buffer: Buffer.from("Name,Registration ID\nAlice,A-1\n"),
+      filename: "participants.csv",
+      mimeType: "text/csv",
+    });
+    await prisma.registrationImport.update({
+      where: { id: preview.batch.id },
+      data: { rowsJson: { ...preview.preview, rows: [{ rowNumber: 2, category: "accepted", errors: [], data: { name: "Not in spreadsheet", registrationId: "FAKE" } }] } },
+    });
+    const committed = await commitRegistrationImport(fixture.actors.coordinator, preview.batch.id);
+    expect(committed.participants.map((participant) => participant.externalRegistrationId)).toEqual(["A-1"]);
+    expect(committed.participants[0].name).toBe("Alice");
+  });
+
+  it("notifies other event managers once when an import completes", async () => {
+    const { fixture, event } = await eventFixture();
+    const preview = await previewRegistrationImport(fixture.actors.coordinator, event.id, {
+      buffer: Buffer.from("Name,Registration ID,Email\nAlice,A-1,alice@example.test\nBob,B-2,bob@example.test\n"),
+      filename: "participants.csv",
+      mimeType: "text/csv",
+    });
+    await commitRegistrationImport(fixture.actors.coordinator, preview.batch.id);
+    const notifications = await prisma.notification.findMany({ where: { eventId: event.id, type: "registration.imported" } });
+    expect(notifications.map((notification) => notification.recipientUserId).sort()).toEqual([fixture.admin.id, fixture.clubAdmin.id].sort());
+    expect(notifications.every((notification) => notification.body.includes("2 participants imported"))).toBe(true);
+    expect(notifications.every((notification) => !notification.body.includes("alice@example.test"))).toBe(true);
+    await commitRegistrationImport(fixture.actors.coordinator, preview.batch.id);
+    expect(await prisma.notification.count({ where: { eventId: event.id, type: "registration.imported" } })).toBe(2);
+    expect(await prisma.notification.count({ where: { eventId: event.id, type: "registration.imported", recipientUserId: fixture.reviewer.id } })).toBe(0);
+    expect(await prisma.notification.count({ where: { eventId: event.id, type: "registration.imported", recipientUserId: fixture.otherAdmin.id } })).toBe(0);
   });
 
   it("makes check-in idempotent, audits corrections, and revokes QR tokens", async () => {

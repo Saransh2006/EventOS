@@ -4,10 +4,29 @@ import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent, type ReactNode } from "react";
 
-type PreviewRow = { name?: string; registrationId?: string; category?: string; errors?: string[] };
+type PreviewRow = {
+  name?: string;
+  registrationId?: string;
+  category?: string;
+  errors?: string[];
+  data?: { name?: string; registrationId?: string };
+};
+function previewValue(row: PreviewRow, field: "name" | "registrationId") {
+  return row.data?.[field] || row[field] || "";
+}
+const IMPORT_MAPPING_FIELDS = [
+  { field: "name", label: "Participant name", required: true },
+  { field: "registrationId", label: "Registration ID", required: true },
+  { field: "email", label: "Email", required: false },
+  { field: "phone", label: "Phone", required: false },
+  { field: "affiliation", label: "Affiliation", required: false },
+  { field: "department", label: "Department", required: false },
+  { field: "year", label: "Year", required: false },
+  { field: "registrationStatus", label: "Registration status", required: false },
+] as const;
 type MutationResult = {
   message?: string;
-  preview?: { counts?: Record<string, number>; rows?: PreviewRow[] };
+  preview?: { counts?: Record<string, number>; rows?: PreviewRow[]; headers?: string[]; mapping?: Record<string, string> };
   batchId?: string;
   qrDataUrl?: string;
   tokenId?: string;
@@ -24,6 +43,8 @@ export function MutationForm({
   redirectTo,
   resultView = "default",
   resetOnSuccess = true,
+  hideResult = false,
+  onResult,
 }: {
   action: string;
   children?: ReactNode;
@@ -33,6 +54,8 @@ export function MutationForm({
   redirectTo?: string;
   resultView?: "default" | "import" | "qr";
   resetOnSuccess?: boolean;
+  hideResult?: boolean;
+  onResult?: (result: MutationResult) => void;
 }) {
   const router = useRouter();
   const [pending, setPending] = useState(false);
@@ -58,6 +81,7 @@ export function MutationForm({
       }
       setMessage(payload.message || "Saved successfully.");
       setResult(payload);
+      onResult?.(payload);
       if (payload.redirectTo || redirectTo) {
         router.push(payload.redirectTo || redirectTo!);
         router.refresh();
@@ -80,13 +104,38 @@ export function MutationForm({
         {message && !result?.preview && !result?.qrDataUrl && <div role="status" className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">{message}</div>}
         <button type="submit" disabled={pending} className="btn-primary mt-4 w-full sm:w-auto">{pending ? "Working…" : submitLabel}</button>
       </form>
-      {result?.preview && (
+      {!hideResult && result?.preview && (
         <div className="mt-5 rounded-xl border border-blue-100 bg-blue-50/50 p-4" aria-live="polite">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div><div className="text-sm font-semibold text-blue-950">Import preview</div><div className="mt-1 text-xs text-blue-700">Review the rows before committing. Duplicate and invalid rows are not imported.</div></div>
             <div className="flex flex-wrap gap-2">{Object.entries(result.preview.counts ?? {}).map(([key, value]) => <span key={key} className="badge bg-white text-blue-700">{key}: {value}</span>)}</div>
           </div>
-          {result.preview.rows && result.preview.rows.length > 0 && <div className="table-wrap mt-4 bg-white"><table className="data-table min-w-[520px]"><thead><tr><th>Participant</th><th>Registration ID</th><th>Status</th></tr></thead><tbody>{result.preview.rows.slice(0, 12).map((row, index) => <tr key={`${row.registrationId ?? "row"}-${index}`}><td>{row.name || "—"}</td><td>{row.registrationId || "—"}</td><td><span className={row.category === "accepted" ? "badge-green" : row.category === "duplicate" ? "badge-amber" : "badge-red"}>{row.category || "invalid"}</span>{row.errors?.length ? <div className="mt-1 text-xs text-red-600">{row.errors.join("; ")}</div> : null}</td></tr>)}</tbody></table></div>}
+          {result.preview.rows && result.preview.rows.length > 0 && <div className="table-wrap mt-4 bg-white"><table className="data-table min-w-[520px]"><thead><tr><th>Participant</th><th>Registration ID</th><th>Status</th></tr></thead><tbody>{result.preview.rows.slice(0, 12).map((row, index) => <tr key={`${previewValue(row, "registrationId") || "row"}-${index}`}><td>{previewValue(row, "name") || "—"}</td><td>{previewValue(row, "registrationId") || "—"}</td><td><span className={row.category === "accepted" ? "badge-green" : row.category === "duplicate" ? "badge-amber" : "badge-red"}>{row.category || "invalid"}</span>{row.errors?.length ? <div className="mt-1 text-xs text-red-600">{row.errors.join("; ")}</div> : null}</td></tr>)}</tbody></table></div>}
+          {result.batchId && result.preview.headers?.length ? (
+            <MutationForm
+              key={JSON.stringify(result.preview.mapping ?? {})}
+              action="registration.remap"
+              hidden={{ batchId: result.batchId }}
+              submitLabel="Apply column mapping"
+              className="mt-4"
+              hideResult
+              resetOnSuccess={false}
+              onResult={(next) => setResult(next)}
+            >
+              <p className="mb-3 text-xs text-blue-800">Choose the source column for each participant field. Name and registration ID are required.</p>
+              <div className="form-grid">
+                {IMPORT_MAPPING_FIELDS.map(({ field, label, required }) => (
+                  <label key={field} className="label" htmlFor={`import-mapping-${field}`}>
+                    {label}{required ? " *" : ""}
+                    <select id={`import-mapping-${field}`} name={`mapping.${field}`} defaultValue={result.preview?.mapping?.[field] ?? ""} required={required} className="select mt-1">
+                      <option value="">Not mapped</option>
+                      {result.preview?.headers?.map((header, index) => <option key={`${header}-${index}`} value={header}>{header}</option>)}
+                    </select>
+                  </label>
+                ))}
+              </div>
+            </MutationForm>
+          ) : null}
           {result.batchId && <MutationForm action="registration.commit" hidden={{ batchId: result.batchId }} submitLabel="Commit accepted rows" className="mt-4" />}
         </div>
       )}

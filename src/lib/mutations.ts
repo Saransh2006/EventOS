@@ -14,7 +14,7 @@ import {
 } from "./services/identity";
 import { activateEvent, addProposalComment, createProposal, reviewProposal, submitProposal, updateProposal } from "./services/proposals";
 import { addTeamMember, createMeeting, createTask, createTeam, updateTaskStatus } from "./services/planning";
-import { commitRegistrationImport, previewRegistrationImport, setParticipantStatus } from "./services/registrations";
+import { commitRegistrationImport, previewRegistrationImport, remapRegistrationImport, setParticipantStatus } from "./services/registrations";
 import { checkinParticipant, correctAttendance, createCheckinToken, importAttendanceSpreadsheet, revokeCheckinToken, scanCheckinToken } from "./services/attendance";
 import { createIncident, createScheduleItem, createSession, updateIncident, updateScheduleActual } from "./services/operations";
 import { createBudgetItem, createSponsor, createSponsorDeliverable, updateSponsorDeliverable } from "./services/finance";
@@ -30,6 +30,7 @@ const OPTIONAL_NULL_FIELDS = new Set([
 
 function setNested(target: Record<string, unknown>, key: string, value: unknown) {
   const parts = key.split(".");
+  if (parts.some((part) => !part || ["__proto__", "prototype", "constructor"].includes(part))) invalid("Invalid form field name");
   let cursor = target;
   for (const part of parts.slice(0, -1)) {
     const next = cursor[part];
@@ -100,6 +101,12 @@ function requiredString(data: Record<string, unknown>, key: string): string {
   const value = data[key];
   if (typeof value !== "string" || !value) invalid(`${key} is required`);
   return value;
+}
+
+function columnMapping(data: Record<string, unknown>): Record<string, string> {
+  const value = data.mapping;
+  if (!value || typeof value !== "object" || Array.isArray(value)) invalid("Invalid column mapping");
+  return value as Record<string, string>;
 }
 
 function optionalString(data: Record<string, unknown>, key: string): string | undefined {
@@ -202,8 +209,12 @@ export async function executeMutation(actor: Actor, action: string, formData: Fo
       return { message: "Meeting created", redirectTo: `/events/${requiredString(data, "eventId")}/planning` };
     }
     case "registration.preview": {
-      const result = await previewRegistrationImport(actor, requiredString(data, "eventId"), { ...fileInput(data), mapping: data.mapping as Record<string, string> | undefined });
+      const result = await previewRegistrationImport(actor, requiredString(data, "eventId"), { ...fileInput(data), mapping: data.mapping === undefined ? undefined : columnMapping(data) });
       return { message: "Import preview ready", preview: result.preview, batchId: result.batch.id };
+    }
+    case "registration.remap": {
+      const result = await remapRegistrationImport(actor, requiredString(data, "batchId"), columnMapping(data));
+      return { message: "Import mapping updated", preview: result.preview, batchId: result.batch.id };
     }
     case "registration.commit": {
       const result = await commitRegistrationImport(actor, requiredString(data, "batchId"));
