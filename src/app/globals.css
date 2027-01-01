@@ -1,0 +1,61 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: #f5f7fb;
+  color: #172033;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+}
+a { color: inherit; text-decoration: none; }
+button, input, select, textarea { font: inherit; }
+button, a { -webkit-tap-highlight-color: transparent; }
+::selection { background: #dbeafe; color: #172554; }
+
+@layer components {
+  .page-shell { @apply mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8; }
+  .page-title { @apply text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl; }
+  .page-subtitle { @apply mt-1 text-sm text-slate-500; }
+  .card { @apply rounded-2xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)]; }
+  .card-pad { @apply p-5 sm:p-6; }
+  .section-title { @apply text-base font-semibold text-slate-900; }
+  .muted { @apply text-sm text-slate-500; }
+  .label { @apply mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-500; }
+  .input { @apply w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10; }
+  .textarea { @apply input min-h-28 resize-y; }
+  .select { @apply input appearance-none pr-9; }
+  .btn { @apply inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition focus:outline-none focus:ring-4 focus:ring-blue-500/20 disabled:cursor-not-allowed disabled:opacity-60; }
+  .btn-primary { @apply btn bg-blue-700 text-white shadow-sm hover:bg-blue-800; }
+  .btn-secondary { @apply btn border border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50; }
+  .btn-danger { @apply btn border border-red-200 bg-white text-red-700 hover:bg-red-50; }
+  .btn-sm { @apply rounded-lg px-3 py-1.5 text-xs; }
+  .badge { @apply inline-flex items-center rounded-full px-2.5 py-1 text-xs font-semibold; }
+  .badge-blue { @apply badge bg-blue-50 text-blue-700; }
+  .badge-green { @apply badge bg-emerald-50 text-emerald-700; }
+  .badge-amber { @apply badge bg-amber-50 text-amber-700; }
+  .badge-red { @apply badge bg-red-50 text-red-700; }
+  .badge-slate { @apply badge bg-slate-100 text-slate-600; }
+  .table-wrap { @apply overflow-x-auto rounded-xl border border-slate-200; }
+  .data-table { @apply w-full min-w-[640px] border-collapse text-left text-sm; }
+  .data-table th { @apply border-b border-slate-200 bg-slate-50 px-4 py-3 text-xs font-semibold uppercase tracking-wide text-slate-500; }
+  .data-table td { @apply border-b border-slate-100 px-4 py-3 align-top text-slate-700; }
+  .data-table tr:last-child td { @apply border-b-0; }
+  .form-grid { @apply grid gap-4 sm:grid-cols-2; }
+  .form-grid .full { @apply sm:col-span-2; }
+  .empty-state { @apply rounded-2xl border border-dashed border-slate-300 bg-white/60 px-6 py-12 text-center; }
+  .stat-value { @apply mt-2 text-3xl font-bold tracking-tight text-slate-950; }
+  .stat-label { @apply text-sm font-medium text-slate-500; }
+  .prose-event p { @apply mb-4 whitespace-pre-wrap text-sm leading-6 text-slate-600; }
+  .prose-event p:last-child { @apply mb-0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { transition-duration: 0.01ms !important; }
+}
